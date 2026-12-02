@@ -93,18 +93,26 @@ function parseLatexSegments(text: string): TextSegment[] {
     ? text.replace(/\\n/g, '\n')
     : text;
   const sourceText = normalizedText
-    .split('\n')
-    .map((line) => {
-      const trimmed = line.trim();
-      const looksLikeEquation = trimmed.includes('=') &&
-        !/\b(?:é|e|que|para|com|dos|das|uma|nos|nas)\b/i.test(trimmed) &&
-        /^[\\A-Za-z0-9{}_^+\-*/=.,()\s]+$/.test(trimmed);
+    .split(/(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\])/g)
+    .map((chunk, idx) => {
+      // Preserve explicit block math untouched so multiline \[...\] / $$...$$
+      // blocks are never double-wrapped line by line.
+      if (idx % 2 === 1) return chunk;
+      return chunk
+        .split('\n')
+        .map((line) => {
+          const trimmed = line.trim();
+          const looksLikeEquation = trimmed.includes('=') &&
+            !/\b(?:é|e|que|para|com|dos|das|uma|nos|nas)\b/i.test(trimmed) &&
+            /^[\\A-Za-z0-9{}_^+\-*/=.,()\s]+$/.test(trimmed);
 
-      return looksLikeEquation && !/^(?:\\\[|\$\$)/.test(trimmed)
-        ? line.replace(trimmed, `\\[${trimmed}\\]`)
-        : line;
+          return looksLikeEquation && !/^(?:\\\[|\\\(|\\ce\{|\$\$)/.test(trimmed)
+            ? line.replace(trimmed, `\\[${trimmed}\\]`)
+            : line;
+        })
+        .join('\n');
     })
-    .join('\n');
+    .join('');
 
   // Delimiters for LaTeX and Chemistry blocks:
   // 1: $$...$$

@@ -263,3 +263,32 @@ test('CHEM-16: AnkiRenderer converte ambientes de lista e comandos de espaçamen
   assert.ok((rendered.match(/class="katex"/g) || []).length >= 3, 'Equações do sistema e dos itens devem continuar em KaTeX');
   assert.ok(!rendered.includes('katex-error'), 'O conteúdo matemático não deve gerar erro KaTeX');
 });
+
+test('CHEM-17: AnkiRenderer preserva blocos \\[...\\] multilinha com \\boxed e <br> sem duplicar delimitadores', () => {
+  const multilineCard = [
+    '\\textbf{Soma de todos os coeficientes}',
+    '\\[',
+    '\\boxed{S = P(1)}',
+    '\\]',
+    '',
+    '\\textbf{Soma dos coeficientes de grau par}',
+    '\\[',
+    '\\boxed{S_{\\text{par}} = \\frac{P(1) + P(-1)}{2}}',
+    '\\]',
+    '',
+    '\\textbf{Soma dos coeficientes de grau ímpar}',
+    '\\[',
+    '\\boxed{S_{\\text{ímpar}} = \\frac{P(1) - P(-1)}{2}}',
+    '\\]',
+  ].join('\n');
+
+  const htmlBrCard = '<strong>Soma de todos os coeficientes</strong><br>\\[<br>\\boxed{S = P(1)}<br>\\]';
+
+  for (const card of [multilineCard, htmlBrCard]) {
+    const rendered = AnkiRenderer.sanitizeCardHtml(AnkiRenderer.renderMath(card));
+    assert.ok(!rendered.includes('katex-error'), 'Não deve gerar erro KaTeX em blocos multilinha');
+    assert.ok(!rendered.includes('\\[') && !rendered.includes('\\]'), 'Delimitadores \\[ \\] não devem vazar no HTML');
+    assert.ok(!rendered.includes('&lt;br&gt;') && !/>\s*br\s*</.test(rendered), 'Tags <br> não devem ser renderizadas dentro do KaTeX');
+    assert.ok(rendered.includes('class="katex-display"'), 'Fórmulas em bloco devem usar katex-display');
+  }
+});

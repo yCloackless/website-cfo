@@ -114,7 +114,29 @@ export class AnkiRenderer {
       .replace(/\\+item\b/gi, '<li>')
       .replace(/\\+vspace\{[^{}]*\}/gi, '<br>')
       .replace(/\\+hrule\b/gi, '<hr>');
-    let prepared = normalizedLatexMarkup
+    const renderedBlocks: string[] = [];
+    const renderBlockToken = (rawBlock: string, mathBody: string): string => {
+      const cleanedMath = mathBody.replace(/<br\s*\/?\s*>/gi, ' ').trim();
+      const heading = cleanedMath.match(/^\\textbf\{([^{}]*)\}$/);
+      if (heading) {
+        return `<strong>${heading[1]}</strong>`;
+      }
+      try {
+        renderedBlocks.push(renderKatexToString(cleanedMath, true));
+      } catch {
+        renderedBlocks.push(rawBlock);
+      }
+      return `\u0000anki-math-${renderedBlocks.length - 1}\u0000`;
+    };
+
+    // Extract explicit block math BEFORE splitting on <br>/\n so multiline
+    // \[...\] and $$...$$ blocks never get <br> injected or double-wrapped.
+    const protectedBlockMath = normalizedLatexMarkup.replace(
+      /\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]/g,
+      (m, g1, g2) => renderBlockToken(m, g1 ?? g2 ?? '')
+    );
+
+    let prepared = protectedBlockMath
       .split(/(<br\s*\/?\s*>|\n)/i)
       .map((part) => {
         if (/^(?:<br\s*\/?\s*>|\n)$/i.test(part)) return '<br>';
@@ -125,23 +147,17 @@ export class AnkiRenderer {
           !/\b(?:é|e|que|para|com|dos|das|uma|nos|nas)\b/i.test(line) &&
           /^[\\A-Za-z0-9{}_^+\-*/=.,()\s]+$/.test(line.trim());
 
-        return looksLikeEquation && !/(?:\\\[|\$\$)/.test(line)
+        return looksLikeEquation && !/(?:\\\[|\\\(|\\ce\{|\$\$)/.test(line)
           ? `\\[${line.trim()}\\]`
           : line;
       })
       .join('');
 
-    // Block math: $$...$$ or \[...\]
-    const renderedBlocks: string[] = [];
-    let rendered = prepared.replace(/\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]/g, (_m, g1, g2) => {
-      const math = g1 || g2 || '';
-      try {
-        renderedBlocks.push(renderKatexToString(math.trim(), true));
-      } catch {
-        renderedBlocks.push(_m);
-      }
-      return `\u0000anki-math-${renderedBlocks.length - 1}\u0000`;
-    });
+    // Render any bare equation lines newly wrapped in \[...\]
+    let rendered = prepared.replace(
+      /\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]/g,
+      (m, g1, g2) => renderBlockToken(m, g1 ?? g2 ?? '')
+    );
 
     // Inline math: [latex]...[/latex], [$]...[/$], \(...\), \ce{...}, and $...$
     rendered = rendered.replace(/(?:\[latex\]|\[\$\])([\s\S]*?)(?:\[\/latex\]|\[\/\$\])|\\\(([\s\S]*?)\\\)|\\ce\{([\s\S]*?)\}|(?<!\\)\$([^\$\n\r]+?)\$/g, (_m, g1, g2, g3, g4) => {
