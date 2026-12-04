@@ -40,6 +40,7 @@ export const DEFAULT_SIDEBAR_GROUPS: Record<SidebarGroupId, string[]> = {
     'leveling',
     'millionGame',
     'flashcards',
+    'diary',
     'calculator',
     'calendar',
   ],
@@ -62,6 +63,7 @@ export const SIDEBAR_ITEM_CATALOG: Record<string, SidebarItemMeta> = {
   leveling: { id: 'leveling', label: 'Nivelamento', defaultGroup: 'studies', badge: '80%' },
   millionGame: { id: 'millionGame', label: 'Show do Milhão', defaultGroup: 'studies', badge: '1M' },
   flashcards: { id: 'flashcards', label: 'Flashcards', defaultGroup: 'studies', badge: 'Anki' },
+  diary: { id: 'diary', label: 'Diário de Estudos', defaultGroup: 'studies', badge: 'Caderno' },
   calculator: { id: 'calculator', label: 'Calculadora IA', defaultGroup: 'studies', badge: 'LaTeX' },
   calendar: { id: 'calendar', label: 'Agenda Notion', defaultGroup: 'studies', badge: 'Notion' },
 

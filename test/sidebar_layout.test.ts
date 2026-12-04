@@ -69,6 +69,7 @@ test('default layout and catalog metadata are consistent and match TacticalSideb
   }
   assert.equal(seen.size, Object.keys(SIDEBAR_ITEM_CATALOG).length);
   assert.equal(SIDEBAR_ITEM_CATALOG.calendar.label, 'Agenda Notion');
+  assert.equal(SIDEBAR_ITEM_CATALOG.diary.label, 'Diário de Estudos');
 });
 
 test('normalizeSidebarLayout handles corrupted, partial, duplicate, and unknown inputs', () => {
@@ -105,6 +106,7 @@ test('normalizeSidebarLayout handles corrupted, partial, duplicate, and unknown 
     'simulations',
     'leveling',
     'millionGame',
+    'diary',
     'calculator',
   ]);
   assert.deepEqual(normalized.groups.actions, DEFAULT_SIDEBAR_GROUPS.actions);

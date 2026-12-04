@@ -136,6 +136,7 @@ import { AnkiRepository } from "./src/db/ankiRepository";
 import { logR2StartupCheck } from "./src/services/anki/ankiMediaStorage";
 import { isValidImportance, normalizeImportance } from "./src/services/anki/ankiImportance";
 import { createMathRouter } from "./src/routes/mathRouter";
+import { createDiaryRouter } from "./src/routes/diaryRouter";
 import { encryptStoredJson, decryptStoredJson } from "./src/utils/storedJsonCrypto";
 import { DEFAULT_CFO_SUBJECTS } from "./src/data/cfoSubjects";
 
@@ -8934,6 +8935,11 @@ app.use('/api/anki', createAnkiRouter(requireUserAuth));
 // 🧮 MATH CHAT CALCULATOR ROUTER (WolframAlpha + Local CAS + Vision OCR)
 // =========================================================================
 app.use('/api/math', createMathRouter(requireUserAuth));
+
+// =========================================================================
+// 📓 STUDY DIARY NOTEBOOK ROUTER (Caderno Clássico)
+// =========================================================================
+app.use('/api/diary', createDiaryRouter(requireUserAuth));
 
 // --- ROTA DE COMPATIBILIDADE LEGADA COM SINCRONIZAÇÃO AUTOMÁTICA ---
 app.get('/api/student/flashcards', requireUserAuth, (req: Request, res: Response) => {

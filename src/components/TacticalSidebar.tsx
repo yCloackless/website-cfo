@@ -36,6 +36,7 @@ import {
   GripVertical,
   ChevronUp,
   ChevronDown,
+  NotebookPen,
 } from 'lucide-react';
 import { AppTheme, GamificationStatus } from '../types';
 import { StreakFlameIcon } from './StreakFlameIcon';
@@ -72,6 +73,7 @@ export type TabType =
   | 'leveling'
   | 'millionGame'
   | 'ifrij'
+  | 'diary'
   | 'calculator';
 
 export const TAB_ROUTE_MAP: Record<TabType, string> = {
@@ -89,6 +91,7 @@ export const TAB_ROUTE_MAP: Record<TabType, string> = {
   millionGame: '/show-do-milhao',
   calendar: '/agenda-notion',
   ifrij: '/ifrj',
+  diary: '/diario',
   calculator: '/calculadora',
 };
 
@@ -109,6 +112,7 @@ export const ROUTE_TAB_MAP: Record<string, TabType> = {
   '/show-do-milhao': 'millionGame',
   '/agenda-notion': 'calendar',
   '/ifrj': 'ifrij',
+  '/diario': 'diary',
   '/calculadora': 'calculator',
 };
 
@@ -831,6 +835,18 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
       badgeClass: {
         dark: 'bg-indigo-950/80 text-indigo-300 border-indigo-800/60',
         light: 'bg-indigo-100 text-indigo-900 border-indigo-300',
+      },
+    },
+    diary: {
+      id: 'diary',
+      label: 'Diário de Estudos',
+      icon: NotebookPen,
+      tabId: 'diary',
+      route: '/diario',
+      badge: 'Caderno',
+      badgeClass: {
+        dark: 'bg-amber-500/20 text-amber-200 border-amber-500/30',
+        light: 'bg-amber-100 text-amber-900 border-amber-300',
       },
     },
     calculator: {

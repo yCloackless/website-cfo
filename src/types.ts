@@ -287,3 +287,50 @@ export interface GamificationStatus {
   todayStr: string;
 }
 
+export type DiaryFontStyle = 'caveat' | 'kalam' | 'cormorant';
+export type DiaryInkColor = 'ink-blue' | 'ink-black' | 'ink-sepia';
+
+export interface DiaryChecklistItem {
+  id: string;
+  text: string;
+  completed: boolean;
+}
+
+export interface DiaryEntry {
+  id: string | null;
+  entryDate: string; // YYYY-MM-DD
+  title: string;
+  content: string;
+  checklist: DiaryChecklistItem[];
+  fontStyle: DiaryFontStyle;
+  inkColor: DiaryInkColor;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface DiarySpreadResponse {
+  success: boolean;
+  leftDate: string;
+  rightDate: string;
+  leftEntry: DiaryEntry;
+  rightEntry: DiaryEntry;
+  preferences: {
+    fontStyle: DiaryFontStyle;
+    inkColor: DiaryInkColor;
+  };
+}
+
+export interface DiaryMonthDaySummary {
+  date: string;
+  hasContent: boolean;
+  checklistTotal: number;
+  checklistCompleted: number;
+  updatedAt: string | null;
+}
+
+export interface DiaryMonthResponse {
+  success: boolean;
+  yearMonth: string;
+  days: DiaryMonthDaySummary[];
+}
+

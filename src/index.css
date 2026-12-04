@@ -4,6 +4,16 @@
 @import "katex/dist/katex.min.css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/inter";
+@import "@fontsource/caveat/400.css";
+@import "@fontsource/caveat/600.css";
+@import "@fontsource/caveat/700.css";
+@import "@fontsource/kalam/300.css";
+@import "@fontsource/kalam/400.css";
+@import "@fontsource/kalam/700.css";
+@import "@fontsource/cormorant-garamond/400.css";
+@import "@fontsource/cormorant-garamond/600.css";
+@import "@fontsource/cormorant-garamond/400-italic.css";
+@import "@fontsource/cormorant-garamond/600-italic.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -1251,4 +1261,264 @@ body.appearance-notion.theme-dark :is(
   .focus\:bg-\[\#132345\]:focus
 ):not(.landing, .landing *, .login-screen, .login-screen *, .rumo-app, .rumo-app *) {
   background-color: #262626;
+}
+
+/* ============================================================================
+   Study Diary ("Caderno Clássico") — Physical Notebook Surface & Handwriting
+   ============================================================================ */
+
+.diary-desk-dark {
+  background:
+    radial-gradient(ellipse at 50% 18%, rgba(120, 74, 42, 0.14) 0%, transparent 60%),
+    radial-gradient(ellipse at 50% 100%, rgba(15, 23, 42, 0.65) 0%, transparent 72%),
+    linear-gradient(180deg, #11151f 0%, #0b0e16 100%);
+}
+
+.diary-desk-light {
+  background:
+    radial-gradient(ellipse at 50% 20%, rgba(255, 250, 240, 0.9) 0%, transparent 65%),
+    linear-gradient(180deg, #efeae0 0%, #e4dccd 100%);
+}
+
+.diary-leather-cover {
+  position: relative;
+  border-radius: 18px;
+  background:
+    radial-gradient(circle at 18% 12%, rgba(255, 214, 170, 0.08) 0%, transparent 45%),
+    radial-gradient(circle at 82% 88%, rgba(255, 214, 170, 0.06) 0%, transparent 45%),
+    linear-gradient(145deg, #3c2417 0%, #27160d 48%, #1b0e08 100%);
+  box-shadow:
+    0 30px 70px -18px rgba(0, 0, 0, 0.72),
+    0 14px 28px -12px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 224, 189, 0.16),
+    inset 0 -2px 6px rgba(0, 0, 0, 0.55);
+}
+
+.diary-leather-stitch {
+  border: 1px dashed rgba(212, 165, 116, 0.28);
+  border-radius: 14px;
+}
+
+.diary-page-stack-left {
+  background: repeating-linear-gradient(
+    to right,
+    #b6a384 0px,
+    #efe5cf 1.5px,
+    #c3b090 2.5px,
+    #f6eedb 4px
+  );
+  box-shadow: inset -2px 0 4px rgba(56, 36, 18, 0.22);
+}
+
+.diary-page-stack-right {
+  background: repeating-linear-gradient(
+    to left,
+    #b6a384 0px,
+    #efe5cf 1.5px,
+    #c3b090 2.5px,
+    #f6eedb 4px
+  );
+  box-shadow: inset 2px 0 4px rgba(56, 36, 18, 0.22);
+}
+
+.diary-paper {
+  background-color: #faf4e4;
+  background-image:
+    radial-gradient(ellipse at 50% 42%, rgba(255, 253, 246, 0.78) 0%, rgba(246, 236, 214, 0.52) 72%, rgba(227, 211, 180, 0.68) 100%);
+  color: #1e2229;
+}
+
+.diary-paper-left-shadow {
+  box-shadow:
+    inset -26px 0 34px -18px rgba(56, 34, 16, 0.26),
+    inset -4px 0 8px -2px rgba(42, 24, 10, 0.2),
+    inset 2px 0 6px rgba(255, 255, 255, 0.55);
+}
+
+.diary-paper-right-shadow {
+  box-shadow:
+    inset 26px 0 34px -18px rgba(56, 34, 16, 0.26),
+    inset 4px 0 8px -2px rgba(42, 24, 10, 0.2),
+    inset -2px 0 6px rgba(255, 255, 255, 0.55);
+}
+
+.diary-paper-single-shadow {
+  box-shadow:
+    inset 16px 0 24px -16px rgba(56, 34, 16, 0.22),
+    inset -8px 0 18px -14px rgba(56, 34, 16, 0.16),
+    0 10px 26px rgba(0, 0, 0, 0.22);
+}
+
+.diary-spine-bridge {
+  background: linear-gradient(
+    to right,
+    rgba(35, 20, 10, 0.28) 0%,
+    rgba(68, 42, 24, 0.16) 35%,
+    rgba(255, 244, 224, 0.22) 50%,
+    rgba(68, 42, 24, 0.16) 65%,
+    rgba(35, 20, 10, 0.28) 100%
+  );
+}
+
+.diary-bookmark-ribbon {
+  background: linear-gradient(90deg, #6d141c 0%, #991b26 42%, #78161f 100%);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 80%, 0 100%);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
+}
+
+/* Ruled notebook lines locked to 2rem (32px) text baseline */
+.diary-ruled-sheet {
+  --diary-margin-x: 42px;
+  background-image:
+    linear-gradient(
+      to right,
+      transparent 0,
+      transparent var(--diary-margin-x),
+      rgba(192, 72, 72, 0.34) var(--diary-margin-x),
+      rgba(192, 72, 72, 0.34) calc(var(--diary-margin-x) + 1.5px),
+      transparent calc(var(--diary-margin-x) + 1.5px)
+    );
+}
+
+@media (min-width: 640px) {
+  .diary-ruled-sheet {
+    --diary-margin-x: 54px;
+  }
+}
+
+.diary-ruled-lines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent calc(2rem - 1px),
+    rgba(116, 144, 178, 0.3) calc(2rem - 1px),
+    rgba(116, 144, 178, 0.3) 2rem
+  );
+  background-attachment: local;
+  background-position: 0 0;
+  background-size: 100% 2rem;
+}
+
+.diary-ruled-line-row {
+  min-height: 2rem;
+  border-bottom: 1px solid rgba(116, 144, 178, 0.3);
+}
+
+/* Handwriting font styles */
+.diary-font-caveat {
+  font-family: 'Caveat', cursive;
+  font-size: 1.38rem;
+  line-height: 2rem;
+  letter-spacing: 0.01em;
+}
+
+.diary-font-kalam {
+  font-family: 'Kalam', cursive;
+  font-size: 1.06rem;
+  line-height: 2rem;
+  letter-spacing: 0.005em;
+}
+
+.diary-font-cormorant {
+  font-family: 'Cormorant Garamond', Georgia, serif;
+  font-style: italic;
+  font-weight: 600;
+  font-size: 1.24rem;
+  line-height: 2rem;
+  letter-spacing: 0.01em;
+}
+
+.diary-title-caveat {
+  font-family: 'Caveat', cursive;
+  font-size: 1.65rem;
+  line-height: 2rem;
+  font-weight: 700;
+}
+
+.diary-title-kalam {
+  font-family: 'Kalam', cursive;
+  font-size: 1.25rem;
+  line-height: 2rem;
+  font-weight: 700;
+}
+
+.diary-title-cormorant {
+  font-family: 'Cormorant Garamond', Georgia, serif;
+  font-style: italic;
+  font-size: 1.48rem;
+  line-height: 2rem;
+  font-weight: 700;
+}
+
+/* Ink color palettes */
+.diary-ink-blue {
+  --diary-ink: #1b3b6f;
+  --diary-ink-muted: rgba(27, 59, 111, 0.48);
+  color: #1b3b6f;
+  caret-color: #1b3b6f;
+}
+
+.diary-ink-black {
+  --diary-ink: #1e2229;
+  --diary-ink-muted: rgba(30, 34, 41, 0.48);
+  color: #1e2229;
+  caret-color: #1e2229;
+}
+
+.diary-ink-sepia {
+  --diary-ink: #4d331f;
+  --diary-ink-muted: rgba(77, 51, 31, 0.5);
+  color: #4d331f;
+  caret-color: #4d331f;
+}
+
+.diary-ink-input::placeholder {
+  color: var(--diary-ink-muted, rgba(27, 59, 111, 0.45));
+}
+
+.diary-ink-input::selection {
+  background: rgba(27, 59, 111, 0.16);
+  color: inherit;
+}
+
+/* 3D Corner-Lift Peel Effect */
+.diary-corner-peel-right {
+  width: var(--curl-size, 14px);
+  height: var(--curl-size, 14px);
+  background: linear-gradient(
+    225deg,
+    rgba(247, 239, 218, 0.12) 0%,
+    rgba(247, 239, 218, 0.15) 48%,
+    #d7c299 50%,
+    #f6edd8 62%,
+    #efe1c1 100%
+  );
+  border-top-left-radius: 6px;
+  box-shadow: -3px -3px 10px rgba(48, 30, 14, 0.24);
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), height 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+
+.diary-corner-peel-left {
+  width: var(--curl-size, 14px);
+  height: var(--curl-size, 14px);
+  background: linear-gradient(
+    135deg,
+    rgba(247, 239, 218, 0.12) 0%,
+    rgba(247, 239, 218, 0.15) 48%,
+    #d7c299 50%,
+    #f6edd8 62%,
+    #efe1c1 100%
+  );
+  border-top-right-radius: 6px;
+  box-shadow: 3px -3px 10px rgba(48, 30, 14, 0.24);
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), height 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+
+.diary-flip-perspective {
+  perspective: 1900px;
+}
+
+.diary-flip-sheet {
+  transform-style: preserve-3d;
+  backface-visibility: hidden;
 }

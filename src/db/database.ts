@@ -1764,6 +1764,27 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_anki_cards_user_queue_due ON anki_cards(user_id, queue, due);
     `,
   },
+  {
+    id: 43,
+    name: '043_study_diary_entries',
+    sql: `
+      CREATE TABLE IF NOT EXISTS study_diary_entries (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        entry_date TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        checklist_json TEXT NOT NULL DEFAULT '[]',
+        font_style TEXT NOT NULL DEFAULT 'caveat',
+        ink_color TEXT NOT NULL DEFAULT 'ink-blue',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_study_diary_user_date ON study_diary_entries(user_id, entry_date);
+      CREATE INDEX IF NOT EXISTS idx_study_diary_user_month ON study_diary_entries(user_id, entry_date);
+    `,
+  },
 ];
 
 

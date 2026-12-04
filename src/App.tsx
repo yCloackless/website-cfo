@@ -106,6 +106,7 @@ const MaintenanceScreen = lazy(() => import('./components/MaintenanceScreen').th
 const NotFound = lazy(() => import('./components/NotFound').then(({ NotFound }) => ({ default: NotFound })));
 const IfriStudyTab = lazy(() => import('./components/IfriStudyTab').then(({ IfriStudyTab }) => ({ default: IfriStudyTab })));
 const MathChatTab = lazy(() => import('./components/calculator/MathChatTab').then(({ MathChatTab }) => ({ default: MathChatTab })));
+const StudyDiaryTab = lazy(() => import('./components/StudyDiaryTab').then(({ StudyDiaryTab }) => ({ default: StudyDiaryTab })));
 const MillionGameTab = lazy(() => import('./components/MillionGameTab').then(({ MillionGameTab }) => ({ default: MillionGameTab })));
 import { ConfirmModal } from './components/ConfirmModal';
 
@@ -2142,6 +2143,7 @@ export default function App() {
     '/configuracoes',
     '/extensao',
     '/admin',
+    '/diario',
     '/calculadora',
   ];
 
@@ -2963,6 +2965,15 @@ export default function App() {
         {activeTab === 'flashcards' && (
           <ErrorNotebookTab
             theme={theme}
+            showToast={showToast}
+          />
+        )}
+
+        {/* Render Tab: Diário de Estudos (Caderno Clássico) */}
+        {activeTab === 'diary' && (
+          <StudyDiaryTab
+            theme={theme}
+            userProfile={userProfile}
             showToast={showToast}
           />
         )}

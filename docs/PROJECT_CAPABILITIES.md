@@ -15,6 +15,11 @@
 - **Caderno de Erros Estruturado (`ErrorNotebookTab.tsx`)**:
   - Registro de questões erradas com categorização da causa raiz (falta de atenção, desconhecimento teórico, pegadinha, tempo escasso).
   - Histórico de resoluções e data de revisão.
+- **Diário de Estudos em Formato de Caderno (`StudyDiaryTab.tsx`, `/diario`)**:
+  - Caderno físico aberto cronológico dia a dia (página esquerda = dia anterior, página direita = dia selecionado no desktop; página única no mobile) com papel pautado e margem clássica.
+  - Três estilos de letra manuscrita legível empacotados localmente (`@fontsource/caveat`, `@fontsource/kalam`, `@fontsource/cormorant-garamond`) e três tintas (`Azul Caneta`, `Preto Grafite`, `Sépia`).
+  - Dobra interativa no canto da folha ao aproximar o mouse nas extremidades esquerda/direita e animação 3D ao clicar para passar a página, além de seletor compacto de mês/ano, mini calendário com destaque nos dias preenchidos e marcadores rápidos (`Ontem`, `Hoje`, `+1 Dia`).
+  - Checklist diário integrado com quadradinhos de conclusão, persistência autoritativa em SQLite/PostgreSQL (`study_diary_entries`, `/api/diary/*`) e cache local otimista por usuário.
 
 ### 1.2 Sistema Avançado de Flashcards Anki (SM-2 Nativo)
 - **Hierarquia de Baralhos & Pastas (Sub-baralhos até 5 Níveis)**:
