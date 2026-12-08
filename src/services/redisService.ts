@@ -102,6 +102,50 @@ export async function clearCadetLockInRedis(userId: string): Promise<void> {
   } catch {}
 }
 
+export interface SingleUseStoreClient {
+  set(key: string, value: string, pxMode: 'PX', ttlMs: number, nxMode: 'NX'): Promise<string | null>;
+  exists(key: string): Promise<number>;
+}
+
+/**
+ * Checks whether a single-use replay-guard key has already been consumed in Redis.
+ * Returns null if Redis is unavailable or fails transiently so callers fall back to local memory.
+ */
+export async function isSingleUseKeyUsedInRedis(
+  key: string,
+  clientOverride?: SingleUseStoreClient | null
+): Promise<boolean | null> {
+  const client = clientOverride !== undefined ? clientOverride : (isRedisAvailable() ? redisClient : null);
+  if (!client) return null;
+  try {
+    return (await client.exists(key)) > 0;
+  } catch (err) {
+    console.warn('⚠️ [Redis] Falha ao consultar chave anti-replay; usando fallback local:', (err as Error).message);
+    return null;
+  }
+}
+
+/**
+ * Atomically claims a single-use replay-guard key in Redis via SET ... PX ttlMs NX.
+ * Returns true if claimed (first use), false if already consumed (replay), or null on fallback.
+ */
+export async function claimSingleUseKeyInRedis(
+  key: string,
+  ttlMs: number,
+  clientOverride?: SingleUseStoreClient | null
+): Promise<boolean | null> {
+  const client = clientOverride !== undefined ? clientOverride : (isRedisAvailable() ? redisClient : null);
+  if (!client) return null;
+  try {
+    const safeTtlMs = Math.max(1000, Math.trunc(ttlMs));
+    const res = await client.set(key, '1', 'PX', safeTtlMs, 'NX');
+    return res === 'OK';
+  } catch (err) {
+    console.warn('⚠️ [Redis] Falha ao registrar chave anti-replay; usando fallback local:', (err as Error).message);
+    return null;
+  }
+}
+
 /**
  * Encerramento gracioso da conexão Redis
  */

@@ -14,7 +14,7 @@ function worker(initial: Record<string, any>, fetcher = async (..._args: any[]) 
   let onMessage: Function;
   const noop = () => {};
   const context = vm.createContext({
-    console, Date, setInterval: noop, clearInterval: noop, fetch: fetcher,
+    console, Date, URL, setInterval: noop, clearInterval: noop, fetch: fetcher,
     chrome: {
       storage: {
         local: {
@@ -82,7 +82,7 @@ test('a extensão repete uma pausa após falha transitória do servidor', async 
   let pauseCalls = 0;
   const w = worker({
     cfo_ext_timer: { status: 'RUNNING', accumulatedMs: 12 * 60_000, startTime: Date.now() - 22 * 60_000 },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async (url: string) => {
     if (!url.endsWith('/pause')) return { ok: true, json: async () => ({}) };
     pauseCalls += 1;
@@ -108,7 +108,7 @@ test('polling antigo do servidor não substitui o estado pausado', async () => {
       accumulatedMs: 34 * 60_000,
       restStartTime: pauseTime,
     },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async () => ({
     ok: true,
     json: async () => ({
@@ -136,7 +136,7 @@ test('uma resposta atrasada de iniciar não reativa o timer já pausado e os com
   let finishStart!: (value: any) => void;
   const w = worker({
     cfo_ext_timer: { status: 'PAUSED', accumulatedMs: 34 * 60_000 },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async (url: string) => {
     calls.push(url);
     if (url.endsWith('/start')) return new Promise((resolve) => { finishStart = resolve; });
@@ -158,7 +158,7 @@ test('polling aplica também mudanças pequenas de startTime e acumulado durante
   const start = Date.now();
   const w = worker({
     cfo_ext_timer: { status: 'RUNNING', accumulatedMs: 720_000, startTime: start },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async () => ({ ok: true, json: async () => ({ status: 'RUNNING', startTime: start + 500, accumulatedTime: 724_000 }) }));
   w.poll();
   await new Promise((resolve) => setImmediate(resolve));
@@ -170,7 +170,7 @@ test('TIMER_PAUSE com payload explícito preserva accumulatedTime e restStartTim
   const now = Date.now();
   const w = worker({
     cfo_ext_timer: { status: 'RUNNING', accumulatedMs: 600_000, startTime: now - 300_000 },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async () => ({ ok: true, json: async () => ({ status: 'PAUSED', accumulatedTime: 900_000 }) }));
 
   w.command('TIMER_PAUSE', {
@@ -219,7 +219,7 @@ test('TIMER_START com payload preserva restAccumulatedMs e startTime no backgrou
   const now = Date.now();
   const w = worker({
     cfo_ext_timer: { status: 'PAUSED', accumulatedMs: 900_000, restStartTime: now - 60_000, restAccumulatedMs: 120_000 },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async () => ({ ok: true, json: async () => ({ status: 'RUNNING', startTime: now, accumulatedTime: 900_000 }) }));
 
   w.command('TIMER_START', {
@@ -293,7 +293,7 @@ test('TIMER_RESET zera completamente o timer no background e define status STOPP
       accumulatedMs: 15 * 60_000,
       startTime: now - 30_000,
     },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async (url: string) => {
     if (url.endsWith('/reset')) {
       resetCalls += 1;
@@ -359,7 +359,7 @@ test('polling do servidor com RUNNING ou PAUSED antigo é ignorado se timer est�
       restStartTime: null,
       resetAt: resetTime,
     },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async () => ({
     ok: true,
     json: async () => ({
@@ -380,7 +380,7 @@ test('resposta atrasada de /start ou /pause não reverte TIMER_RESET', async () 
   let finishStart!: (value: any) => void;
   const w = worker({
     cfo_ext_timer: { status: 'RUNNING', accumulatedMs: 60_000 },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async (url: string) => {
     if (url.endsWith('/start')) return new Promise((resolve) => { finishStart = resolve; });
     return { ok: true, json: async () => ({ status: 'STOPPED', elapsedMs: 0 }) };
@@ -405,7 +405,7 @@ test('múltiplos cliques rápidos de RESET são idempotentes e mantêm 00:00:00 
   let resetCount = 0;
   const w = worker({
     cfo_ext_timer: { status: 'RUNNING', accumulatedMs: 120_000 },
-    cfo_ext_settings: { serverUrl: 'http://local.test', token: 'fixture' },
+    cfo_ext_settings: { serverUrl: 'http://localhost:3000', token: 'fixture' },
   }, async (url: string) => {
     if (url.endsWith('/reset')) {
       resetCount++;
@@ -487,5 +487,25 @@ test('harmonia perfeita de relógio: badge do background e display do popup calc
   assert.equal(bgSecs, 33, 'Badge deve indicar 33s');
   assert.equal(popupSecs, 33, 'Popup sincronizado deve indicar exatamente 33s, eliminando o atraso de 6s');
   assert.equal(bgSecs, popupSecs, 'Discrepância entre badge e janela deve ser rigorosamente 0');
+});
+
+test('segurança: background.js nunca envia Bearer token para serverUrl não autorizada', async () => {
+  const fetchUrls: string[] = [];
+  const w = worker(
+    {
+      cfo_ext_timer: { status: 'STOPPED', accumulatedMs: 0, startTime: null },
+      cfo_ext_settings: { serverUrl: 'https://attacker.example', token: 'secret-bearer-token' },
+    },
+    async (url: string) => {
+      fetchUrls.push(String(url));
+      return { ok: true, json: async () => ({}) };
+    }
+  );
+  w.poll();
+  w.command('TIMER_START', { subjectId: 'geral', subjectName: 'Geral' });
+  w.command('TIMER_PAUSE', {});
+  w.command('TIMER_RESET', {});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fetchUrls.length, 0, 'Nenhuma requisição com Bearer token pode ser enviada para origem fora da allowlist');
 });
 

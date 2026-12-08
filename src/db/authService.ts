@@ -257,8 +257,11 @@ export class AuthService {
     password: string,
     meta?: { ip?: string; userAgent?: string; rememberMe?: boolean }
   ): Promise<LoginResult> {
-    const cleanId = (identifier || '').toLowerCase().trim();
-    if (!cleanId || typeof password !== 'string' || !password || password.length > 128) {
+    if (typeof identifier !== 'string' || typeof password !== 'string') {
+      return { success: false, message: 'Usuário e senha são obrigatórios.' };
+    }
+    const cleanId = identifier.toLowerCase().trim();
+    if (!cleanId || !password || password.length > 128) {
       return { success: false, message: 'Usuário e senha são obrigatórios.' };
     }
 
@@ -662,10 +665,11 @@ export class AuthService {
     this.auditRepo.log({
       action: 'PASSWORD_RESET_REQUEST',
       actor: user.username,
+      actorUserId: user.id,
       resource: '/api/v2/auth/forgot-password',
       status: 'SUCCESS',
       ip,
-      details: { email: user.email },
+      details: { requested: true },
     });
 
     // Envia o código por e-mail via Resend para o e-mail real do usuário
@@ -689,17 +693,20 @@ export class AuthService {
     newPassword: string,
     ip?: string
   ): Promise<{ success: boolean; message: string }> {
-    const cleanEmail = (email || '').toLowerCase().trim();
-    if (!cleanEmail || !code || !newPassword) {
+    if (typeof email !== 'string' || typeof code !== 'string' || typeof newPassword !== 'string') {
+      return { success: false, message: 'E-mail, código e nova senha são obrigatórios.' };
+    }
+    const cleanEmail = email.toLowerCase().trim();
+    if (!cleanEmail || !code.trim() || !newPassword) {
       return { success: false, message: 'E-mail, código e nova senha são obrigatórios.' };
     }
 
-    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    if (newPassword.length < 8 || newPassword.length > 128) {
       return { success: false, message: 'A nova senha deve ter entre 8 e 128 caracteres.' };
     }
 
     const user = this.findUserByIdentifier(cleanEmail);
-    if (!user) {
+    if (!user || user.status !== 'active') {
       return { success: false, message: 'Código de recuperação inválido ou expirado.' };
     }
 
@@ -744,7 +751,7 @@ export class AuthService {
     const user = this.userRepo.findById(userId);
     if (!user) return { success: false, message: 'Usuário não encontrado.' };
 
-    if (typeof currentPass !== 'string' || typeof newPass !== 'string') {
+    if (typeof currentPass !== 'string' || typeof newPass !== 'string' || currentPass.length > 128) {
       return { success: false, message: 'Informe a senha atual e a nova senha.' };
     }
 
@@ -780,7 +787,10 @@ export class AuthService {
     currentPassword?: string,
     ip?: string
   ): Promise<{ success: boolean; message: string }> {
-    const cleanEmail = (newEmail || '').toLowerCase().trim();
+    if (typeof newEmail !== 'string') {
+      return { success: false, message: 'Informe um endereço de e-mail válido.' };
+    }
+    const cleanEmail = newEmail.toLowerCase().trim();
     if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
       return { success: false, message: 'Informe um endereço de e-mail válido.' };
     }
@@ -788,7 +798,7 @@ export class AuthService {
     const user = this.userRepo.findById(userId);
     if (!user) return { success: false, message: 'Usuário não encontrado.' };
 
-    if (!currentPassword) {
+    if (typeof currentPassword !== 'string' || !currentPassword || currentPassword.length > 128) {
       return { success: false, message: 'A senha atual é obrigatória para confirmar a alteração do e-mail.' };
     }
     const isMatch = await bcrypt.compare(currentPassword, user.passwordHash);
@@ -806,10 +816,11 @@ export class AuthService {
     this.auditRepo.log({
       action: 'EMAIL_UPDATED',
       actor: user.username,
+      actorUserId: user.id,
       resource: `/users/${userId}`,
       status: 'SUCCESS',
       ip,
-      details: { newEmail: cleanEmail },
+      details: { updated: true },
     });
 
     return { success: true, message: 'E-mail atualizado com sucesso.' };

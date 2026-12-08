@@ -5,6 +5,8 @@ const WOLFRAM_ENDPOINT = 'https://api.wolframalpha.com/v2/query';
 const SOURCE_LABEL = 'WolframAlpha API';
 
 export function isWolframConfigured(): boolean {
+  const externalAiEnabled = process.env.ENABLE_EXTERNAL_AI === 'true' || process.env.NODE_ENV !== 'production';
+  if (!externalAiEnabled) return false;
   const key = (process.env.WOLFRAM_APP_ID || '').trim();
   return key.length >= 6 && !key.includes('COLE_AQUI') && !key.includes('exemplo');
 }

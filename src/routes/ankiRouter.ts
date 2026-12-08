@@ -956,10 +956,19 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
           mime = check.detectedMime;
         } else if (ext === '.gif') {
           const isGif = mf.buffer.length >= 6 &&
+            mf.buffer.length <= 5 * 1024 * 1024 &&
             (mf.buffer.subarray(0, 6).toString('ascii') === 'GIF87a' || mf.buffer.subarray(0, 6).toString('ascii') === 'GIF89a');
           if (!isGif) continue;
           mime = 'image/gif';
         } else if (ext === '.mp3' || ext === '.ogg' || ext === '.wav' || ext === '.m4a') {
+          if (mf.buffer.length < 4 || mf.buffer.length > 5 * 1024 * 1024) continue;
+          const b = mf.buffer;
+          const validAudio =
+            (ext === '.mp3' && (b.subarray(0, 3).toString('ascii') === 'ID3' || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0))) ||
+            (ext === '.ogg' && b.subarray(0, 4).toString('ascii') === 'OggS') ||
+            (ext === '.wav' && b.length >= 12 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WAVE') ||
+            (ext === '.m4a' && b.length >= 8 && b.subarray(4, 8).toString('ascii') === 'ftyp');
+          if (!validAudio) continue;
           mime = ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : ext === '.wav' ? 'audio/wav' : 'audio/mp4';
         }
         if (!mime) continue;

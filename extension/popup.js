@@ -4,6 +4,33 @@
  * Preserves all business logic, timer communication, leveling calculation and platform synchronization.
  */
 
+const ALLOWED_SERVER_ORIGINS = new Set([
+  'https://cfo-oficial-agorasim.onrender.com',
+]);
+
+const ALLOWED_TAB_URL_PATTERNS = [
+  'https://cfo-oficial-agorasim.onrender.com/*',
+  'http://localhost/*',
+  'https://localhost/*',
+  'http://127.0.0.1/*',
+  'https://127.0.0.1/*',
+];
+
+function normalizeAllowedServerUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (ALLOWED_SERVER_ORIGINS.has(parsed.origin)) return parsed.origin;
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // Safe wrapper for chrome.storage.local to allow standalone browser preview & extension runtime
 const storage = {
   get: async (keys) => {
@@ -439,7 +466,9 @@ function persistLevelingState(snapshot = state.leveling) {
   });
   levelingCloudWrites = levelingCloudWrites.catch(() => {}).then(async () => {
     if (!savedSnapshot.cloudHydrated || !state.settings.serverUrl || !state.settings.token) return;
-    const response = await fetch(`${state.settings.serverUrl}/api/leveling/session?client=extension`, {
+    const safeUrl = normalizeAllowedServerUrl(state.settings.serverUrl);
+    if (!safeUrl) return;
+    const response = await fetch(`${safeUrl}/api/leveling/session?client=extension`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -510,10 +539,11 @@ function setConnectionStatus(status) {
 }
 
 async function fetchLevelingFromCloud(allowApply = false) {
-  if (!state.settings.serverUrl || !state.settings.token) return;
+  const safeUrl = normalizeAllowedServerUrl(state.settings.serverUrl);
+  if (!safeUrl || !state.settings.token) return;
   const revisionAtRequest = state.leveling.revision;
   try {
-    const response = await fetch(`${state.settings.serverUrl}/api/leveling/session?client=extension`, {
+    const response = await fetch(`${safeUrl}/api/leveling/session?client=extension`, {
       headers: { Authorization: `Bearer ${state.settings.token}` },
     });
     if (!response.ok) return;
@@ -570,7 +600,7 @@ els.toggleToken.addEventListener('click', () => {
 function broadcastToWebTabs(timerState) {
   if (!timerState || typeof chrome === 'undefined' || !chrome.tabs || !chrome.tabs.query) return;
   try {
-    chrome.tabs.query({}, (tabs) => {
+    chrome.tabs.query({ url: ALLOWED_TAB_URL_PATTERNS }, (tabs) => {
       if (chrome.runtime.lastError || !tabs) return;
       for (const tab of tabs) {
         if (!tab.id) continue;
@@ -732,8 +762,9 @@ if (els.timerSubject) {
     await storage.set({ cfo_ext_timer: state.timer });
     broadcastToWebTabs(state.timer);
 
-    if (state.settings.serverUrl && state.settings.token) {
-      fetch(`${state.settings.serverUrl}/api/timer/subject`, {
+    const safeSubjectUrl = normalizeAllowedServerUrl(state.settings.serverUrl);
+    if (safeSubjectUrl && state.settings.token) {
+      fetch(`${safeSubjectUrl}/api/timer/subject`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -798,8 +829,9 @@ els.btnTimerReset.addEventListener('click', async () => {
     }
   );
 
-  if (state.settings.serverUrl && state.settings.token) {
-    fetch(`${state.settings.serverUrl}/api/timer/reset`, {
+  const safeResetUrl = normalizeAllowedServerUrl(state.settings.serverUrl);
+  if (safeResetUrl && state.settings.token) {
+    fetch(`${safeResetUrl}/api/timer/reset`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -819,13 +851,19 @@ els.btnTimerSave.addEventListener('click', async () => {
     return switchTab('settings');
   }
 
+  const safeSaveUrl = normalizeAllowedServerUrl(state.settings.serverUrl);
+  if (!safeSaveUrl) {
+    showToast('Servidor não autorizado. Use o servidor oficial CFO CBMERJ.', 'error');
+    return switchTab('settings');
+  }
+
   const selectedOption = els.timerSubject?.options?.[els.timerSubject.selectedIndex];
   const subjectId = els.timerSubject?.value || 'geral';
   const subjectName = selectedOption?.text || 'Estudo Geral / Questões';
   els.btnTimerSave.disabled = true;
 
   try {
-    const response = await fetch(`${state.settings.serverUrl}/api/timer/save-session`, {
+    const response = await fetch(`${safeSaveUrl}/api/timer/save-session`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -882,8 +920,17 @@ els.achievementContinue.addEventListener('click', async () => {
 // Settings & Sync Form Listener
 els.formSettings.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const url = els.serverUrl.value.trim().replace(/\/+$/, '');
+  const rawUrl = els.serverUrl.value.trim().replace(/\/+$/, '');
+  const url = normalizeAllowedServerUrl(rawUrl);
   const token = els.authToken.value.trim();
+
+  if (!url) {
+    setConnectionStatus('error');
+    els.settingsFeedback.className = 'feedback-msg error';
+    els.settingsFeedback.textContent = 'URL de servidor não permitida. Use apenas o servidor oficial CFO CBMERJ ou localhost.';
+    showToast('Servidor não autorizado.', 'error');
+    return;
+  }
 
   els.settingsFeedback.className = 'feedback-msg';
   els.settingsFeedback.textContent = 'Testando conexão com o servidor…';
@@ -1002,10 +1049,11 @@ async function initPopup() {
     startTimerTicker();
   }
 
-  if (state.settings.serverUrl && state.settings.token) {
+  const safeInitUrl = normalizeAllowedServerUrl(state.settings.serverUrl);
+  if (safeInitUrl && state.settings.token) {
     setConnectionStatus('connecting');
     const revision = timerRevision;
-    fetch(`${state.settings.serverUrl}/api/timer/status`, {
+    fetch(`${safeInitUrl}/api/timer/status`, {
       headers: { Authorization: `Bearer ${state.settings.token}` },
     })
       .then(async (response) => {

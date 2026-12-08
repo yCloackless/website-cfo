@@ -4,6 +4,7 @@ import path from "path";
 import fs from "fs";
 import crypto from "crypto";
 import { isIP } from 'node:net';
+import { createRequire } from 'node:module';
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import { GoogleGenAI, Type } from "@google/genai";
@@ -127,7 +128,12 @@ import { parseAnswerTokens, formatAnswerTokens, clampQuestionCount } from "./src
 import { getBoardIntelligenceService } from "./src/services/boardIntelligenceService";
 import { adminRealtimeHub, AdminRealtimeEventType } from "./src/services/realtimeHub";
 import { createAuthMiddlewares } from "./src/middleware/auth";
-import { createRateLimitRedisStore, isRedisAvailable } from "./src/services/redisService";
+import {
+  createRateLimitRedisStore,
+  isRedisAvailable,
+  isSingleUseKeyUsedInRedis,
+  claimSingleUseKeyInRedis,
+} from "./src/services/redisService";
 import { telemetryService } from "./src/services/telemetryService";
 import { StudentStudyRepository } from "./src/db/studentStudyRepository";
 import { calculatePriorityScore, classifyPriority, weightedAverage } from "./src/services/studentStudyPriority";
@@ -861,15 +867,17 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     if (hostname === 'localhost' || hostname === '127.0.0.1') return next();
   }
 
-  // Permite requisições same-host legítimas do navegador
+  // Permite requisições same-host legítimas do navegador (exige HTTPS e host exato em produção)
   if (sourceOrigin) {
     try {
-      const originHost = new URL(sourceOrigin).host.toLowerCase();
+      const originParsed = new URL(sourceOrigin);
+      const originHost = originParsed.host.toLowerCase();
       const rawHostHeader = isTrustedEdge(req)
         ? (req.headers['x-forwarded-host'] || req.headers.host || '')
         : (req.headers.host || '');
-      const requestHost = String(rawHostHeader).toLowerCase();
-      if (requestHost && (originHost === requestHost || originHost === requestHost.split(':')[0])) return next();
+      const requestHost = String(rawHostHeader).split(',')[0].trim().toLowerCase();
+      const schemeOk = process.env.NODE_ENV !== 'production' || originParsed.protocol === 'https:';
+      if (schemeOk && requestHost && originHost === requestHost) return next();
     } catch {}
   }
 
@@ -879,15 +887,43 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   });
 });
 
-// Os visuais de ponto são documentos HTML autocontidos: precisam executar o
-// módulo inline e importar somente o Three.js do CDN, sem abrir essa exceção
-// para as demais páginas da aplicação.
+// Os visuais de ponto carregam módulos JS estáticos e Three.js servidos localmente
+// via 'self', eliminando 'unsafe-inline' e qualquer CDN externo na CSP.
 app.use(['/point-sphere.html', '/blackhole-disc.html'], (_req, res, next) => {
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self'; connect-src 'self' https://cdn.jsdelivr.net; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
   );
   next();
+});
+
+function resolveThreeBuildDir(): string {
+  try {
+    const req = typeof require === 'function' ? require : createRequire(import.meta.url);
+    return path.dirname(req.resolve('three'));
+  } catch {
+    return path.resolve(process.cwd(), 'node_modules', 'three', 'build');
+  }
+}
+
+const THREE_BUILD_DIR = resolveThreeBuildDir();
+const ALLOWED_LOCAL_THREE_FILES: Record<string, string> = {
+  'three.module.js': path.join(THREE_BUILD_DIR, 'three.module.js'),
+  'three.core.js': path.join(THREE_BUILD_DIR, 'three.core.js'),
+};
+
+app.get('/vendor/three/:file', (req: Request, res: Response) => {
+  const fileName = String(req.params.file || '');
+  const resolved = Object.prototype.hasOwnProperty.call(ALLOWED_LOCAL_THREE_FILES, fileName)
+    ? ALLOWED_LOCAL_THREE_FILES[fileName]
+    : null;
+  if (!resolved || !fs.existsSync(resolved)) {
+    return res.status(404).end();
+  }
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.sendFile(resolved);
 });
 
 app.use(
@@ -1189,6 +1225,7 @@ function getSystemIntegrationRepo(): SystemIntegrationRepository | null {
   }
 }
 
+const CALENDAR_SESSION_CRYPTO_CONTEXT = 'google_calendar_session';
 let lastCalendarDecryptWarnHash: string | null = null;
 
 function readCalendarSession(): CalendarSession | null {
@@ -1198,7 +1235,11 @@ function readCalendarSession(): CalendarSession | null {
     const integration = repo?.get("google_calendar");
     if (integration?.encryptedPayload) {
       try {
-        const stored = decryptStoredJson<CalendarSession>(integration.encryptedPayload);
+        const stored = decryptStoredJson<CalendarSession>(
+          integration.encryptedPayload,
+          CALENDAR_SESSION_CRYPTO_CONTEXT,
+          { allowDefaultContextFallback: true }
+        );
         lastCalendarDecryptWarnHash = null;
         if (stored.legacy) saveCalendarSession(stored.value);
         return stored.value;
@@ -1221,7 +1262,11 @@ function readCalendarSession(): CalendarSession | null {
   try {
     if (fs.existsSync(CALENDAR_SESSION_FILE)) {
       const raw = fs.readFileSync(CALENDAR_SESSION_FILE, "utf-8");
-      const stored = decryptStoredJson<CalendarSession>(raw);
+      const stored = decryptStoredJson<CalendarSession>(
+        raw,
+        CALENDAR_SESSION_CRYPTO_CONTEXT,
+        { allowDefaultContextFallback: true }
+      );
       // Auto-migra a sessão legada de arquivo diretamente para o banco de dados
       saveCalendarSession(stored.value);
       return stored.value;
@@ -1249,7 +1294,7 @@ function readCalendarSession(): CalendarSession | null {
 }
 
 function saveCalendarSession(session: CalendarSession): void {
-  const encrypted = encryptStoredJson(session);
+  const encrypted = encryptStoredJson(session, CALENDAR_SESSION_CRYPTO_CONTEXT);
 
   // 1. Persistir no Banco de Dados (PostgreSQL / SQLite) para sobreviver a deploys perpétuos
   try {
@@ -1406,9 +1451,10 @@ function getGeminiClient(): GoogleGenAI | null {
 const ADMIN_USER = process.env.ADMIN_USER || "admin";
 const CONFIGURED_SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SECURITY_CONFIG_FILE = path.join(process.cwd(), "data", "security-config.json");
+const SECURITY_CONFIG_CRYPTO_CONTEXT = 'security_config';
 
 async function safeComparePassword(input: string, hash: string): Promise<boolean> {
-  if (!input || !hash || !hash.startsWith('$2')) return false;
+  if (typeof input !== 'string' || !input || input.length > 128 || !hash || !hash.startsWith('$2')) return false;
   try { return await bcrypt.compare(input, hash); } catch { return false; }
 }
 
@@ -1423,7 +1469,11 @@ function getSecurityConfig(): SecurityConfig {
   try {
     if (fs.existsSync(SECURITY_CONFIG_FILE)) {
       const raw = fs.readFileSync(SECURITY_CONFIG_FILE, "utf-8");
-      const stored = decryptStoredJson<SecurityConfig>(raw);
+      const stored = decryptStoredJson<SecurityConfig>(
+        raw,
+        SECURITY_CONFIG_CRYPTO_CONTEXT,
+        { allowDefaultContextFallback: true }
+      );
       const parsed = stored.value;
       if (stored.legacy) saveSecurityConfig(parsed);
       const secret = process.env.TOTP_SECRET || parsed.totpSecret || generateSecret();
@@ -1466,7 +1516,11 @@ function saveSecurityConfig(config: SecurityConfig): void {
   try {
     const dir = path.dirname(SECURITY_CONFIG_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(SECURITY_CONFIG_FILE, encryptStoredJson(config), { encoding: 'utf-8', mode: 0o600 });
+    fs.writeFileSync(
+      SECURITY_CONFIG_FILE,
+      encryptStoredJson(config, SECURITY_CONFIG_CRYPTO_CONTEXT),
+      { encoding: 'utf-8', mode: 0o600 }
+    );
   } catch (e) {
     console.warn("Falha ao gravar security-config.json:", e);
   }
@@ -1692,7 +1746,11 @@ function requireAdminOnlyAuth(req: Request, res: Response, next: NextFunction) {
 function requireAdminWriteAuth(req: Request, res: Response, next: NextFunction) {
   return baseRequireAdminWriteAuth(req, res, next);
 }
-app.use('/avatars', requireUserAuth, express.static(path.join(process.cwd(), 'data', 'avatars'), { dotfiles: 'deny', index: false }));
+app.use('/avatars', requireUserAuth, (_req, res, next) => {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox;");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+}, express.static(path.join(process.cwd(), 'data', 'avatars'), { dotfiles: 'deny', index: false }));
 
 // ==========================================
 // 🚨 EMERGENCY LOCKDOWN & SYSTEM CONTAINMENT MIDDLEWARE
@@ -1741,13 +1799,14 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   return next();
 });
 
-function createStepUpToken(username: string, userId?: string): { token: string; expiresIn: number } {
+function createStepUpToken(username: string, userId?: string, sessionId?: string): { token: string; expiresIn: number } {
   const config = getSecurityConfig();
   const expiresIn = 5 * 60; // 5 minutos (300 segundos)
   const expiresAt = Date.now() + expiresIn * 1000;
   const payload = {
     u: username,
     userId: userId || null,
+    sid: sessionId || null,
     purpose: "admin_step_up",
     exp: expiresAt,
     iat: Date.now(),
@@ -1760,7 +1819,7 @@ function createStepUpToken(username: string, userId?: string): { token: string; 
   };
 }
 
-function verifyStepUpToken(token?: string | null): { valid: boolean; username?: string; userId?: string } {
+function verifyStepUpToken(token?: string | null): { valid: boolean; username?: string; userId?: string; sessionId?: string | null } {
   if (!token || typeof token !== "string") return { valid: false };
   const parts = token.split(".");
   if (parts.length !== 2) return { valid: false };
@@ -1782,6 +1841,7 @@ function verifyStepUpToken(token?: string | null): { valid: boolean; username?: 
       valid: true,
       username: payload.u,
       userId: payload.userId,
+      sessionId: typeof payload.sid === 'string' ? payload.sid : null,
     };
   } catch {
     return { valid: false };
@@ -1814,7 +1874,7 @@ function createLoginChallenge(user: DbUser, clientIp?: string): string {
   return `${payload}.${signature}`;
 }
 
-function verifyLoginChallenge(challenge?: unknown, clientIp?: string, consume = false): DbUser | null {
+async function verifyLoginChallenge(challenge?: unknown, clientIp?: string, consume = false): Promise<DbUser | null> {
   if (typeof challenge !== 'string') return null;
   const [payload, signature, extra] = challenge.split('.');
   if (!payload || !signature || extra) return null;
@@ -1830,13 +1890,31 @@ function verifyLoginChallenge(challenge?: unknown, clientIp?: string, consume = 
     if (typeof decoded.jti !== 'string' || !decoded.jti) return null;
     pruneUsedLoginChallenges(now);
     if (usedLoginChallenges.has(decoded.jti)) return null;
-    if (decoded.ipHash && clientIp) {
+    if (decoded.ipHash) {
+      if (!clientIp) return null;
       const currentIpHash = crypto.createHmac('sha256', secret).update(clientIp.trim().replace(/^::ffff:/, '')).digest('base64url').slice(0, 24);
-      if (currentIpHash !== decoded.ipHash) return null;
+      const a = Buffer.from(currentIpHash);
+      const b = Buffer.from(String(decoded.ipHash));
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     }
     const user = userRepoInstance.findById(String(decoded.userId || ''));
     if (user?.role === 'admin' && user.status === 'active') {
-      if (consume) usedLoginChallenges.set(decoded.jti, Number(decoded.exp));
+      const redisKey = `replay:login_challenge:${decoded.jti}`;
+      if (consume) {
+        const remainingMs = Math.max(1000, Number(decoded.exp) - now);
+        const claimedInRedis = await claimSingleUseKeyInRedis(redisKey, remainingMs);
+        if (claimedInRedis === false || usedLoginChallenges.has(decoded.jti)) {
+          usedLoginChallenges.set(decoded.jti, Number(decoded.exp));
+          return null;
+        }
+        usedLoginChallenges.set(decoded.jti, Number(decoded.exp));
+      } else {
+        const usedInRedis = await isSingleUseKeyUsedInRedis(redisKey);
+        if (usedInRedis === true) {
+          usedLoginChallenges.set(decoded.jti, Number(decoded.exp));
+          return null;
+        }
+      }
       return user;
     }
     return null;
@@ -1850,7 +1928,9 @@ function requireStepUpAuth(req: Request, res: Response, next: NextFunction) {
   const token = typeof stepUpHeader === "string" ? String(stepUpHeader).trim() : null;
 
   const result = verifyStepUpToken(token);
-  if (!result.valid || result.userId !== (req as any).user?.userId) {
+  const currentSessionId = (req as any).user?.sessionId || null;
+  const sessionMatches = !result.sessionId || !currentSessionId || result.sessionId === currentSessionId;
+  if (!result.valid || result.userId !== (req as any).user?.userId || !sessionMatches) {
     return res.status(403).json({
       error: "STEP_UP_REQUIRED",
       message: "Esta ação administrativa crítica exige confirmação recente de identidade (Step-Up 2FA/Senha).",
@@ -1870,26 +1950,36 @@ function cleanupUsedTotpCodes(): void {
   }
 }
 
-function verifyTotpToken(token: string, secret: string): boolean {
+async function verifyTotpToken(token: string, secret: string): Promise<boolean> {
   if (typeof token !== 'string' || typeof secret !== 'string') return false;
   const cleanToken = token.trim().replace(/[\s-]+/g, "");
   if (!/^\d{6}$/.test(cleanToken)) return false;
 
+  const replayKey = crypto.createHmac('sha256', secret).update(cleanToken).digest('hex').slice(0, 32);
+
   // Proteção anti-replay: mesmo código não pode ser reutilizado no mesmo ciclo
-  if (usedTotpCodes.has(cleanToken)) {
+  cleanupUsedTotpCodes();
+  if (usedTotpCodes.has(replayKey)) {
     console.warn('[2FA] Tentativa de reutilização de código TOTP detectada.');
     return false;
   }
 
   // Tolerância profissional com epochTolerance de 60s (±2 intervalos de 30s para drift de celular)
   const result = verifySync({ token: cleanToken, secret, epochTolerance: 60 });
-  if (result && result.valid) {
-    usedTotpCodes.set(cleanToken, Date.now());
-    cleanupUsedTotpCodes();
-    return true;
+  if (!result || !result.valid) {
+    return false;
   }
 
-  return false;
+  const claimedInRedis = await claimSingleUseKeyInRedis(`replay:totp:${replayKey}`, 180_000);
+  if (claimedInRedis === false || usedTotpCodes.has(replayKey)) {
+    usedTotpCodes.set(replayKey, Date.now());
+    console.warn('[2FA] Tentativa de reutilização de código TOTP detectada.');
+    return false;
+  }
+
+  usedTotpCodes.set(replayKey, Date.now());
+  cleanupUsedTotpCodes();
+  return true;
 }
 
 // 1. Rota de Status do 2FA (Verifica se já foi ativado permanentemente)
@@ -3035,11 +3125,12 @@ const resolveLoginAccountKey = (identifier: string) => {
 app.post("/api/auth/check-credentials", authLimiter, (req, res, next) => loginIdentifierProtection(req, res, next, resolveLoginAccountKey), async (req: Request, res: Response) => {
   try {
     const { username, email, password, turnstileToken } = req.body || {};
-    const inputUser = (email || username || "").trim().toLowerCase();
+    const rawUser = typeof email === "string" && email.trim() ? email : (typeof username === "string" ? username : "");
+    const inputUser = rawUser.trim().toLowerCase();
     const clientIp = getClientIp(req);
     const isAdmIp = isAdminIp(clientIp);
 
-    if (!inputUser || !password) {
+    if (!inputUser || typeof password !== "string" || !password || password.length > 128) {
       return res.status(400).json({
         success: false,
         error: "MISSING_FIELDS",
@@ -3157,12 +3248,13 @@ app.post("/api/auth/check-credentials", authLimiter, (req, res, next) => loginId
 app.post("/api/auth/verify-2fa", twoFactorLimiter, (req, res, next) => loginIdentifierProtection(req, res, next, resolveLoginAccountKey), async (req: Request, res: Response) => {
   try {
     const { username, email, password, token, recoveryCode, rememberMe, turnstileToken, challenge } = req.body || {};
-    const inputUser = (email || username || "").trim().toLowerCase();
+    const rawUser = typeof email === "string" && email.trim() ? email : (typeof username === "string" ? username : "");
+    const inputUser = rawUser.trim().toLowerCase();
     const clientIp = getClientIp(req);
-    const challengedUser = verifyLoginChallenge(challenge, clientIp, false);
+    const challengedUser = await verifyLoginChallenge(challenge, clientIp, false);
     const isAdmIp = isAdminIp(clientIp) || Boolean(challengedUser);
 
-    if (!inputUser || !password) {
+    if (!inputUser || typeof password !== "string" || !password || password.length > 128) {
       return res.status(400).json({
         error: "MISSING_FIELDS",
         message: "Usuário e senha são obrigatórios.",
@@ -3229,7 +3321,7 @@ app.post("/api/auth/verify-2fa", twoFactorLimiter, (req, res, next) => loginIden
         });
       }
 
-      const isCodeValid = verifyTotpToken(token, config.totpSecret);
+      const isCodeValid = await verifyTotpToken(token, config.totpSecret);
       if (!isCodeValid) {
         logSecurityEvent(req, {
           action: "2FA_FAILED",
@@ -3245,9 +3337,15 @@ app.post("/api/auth/verify-2fa", twoFactorLimiter, (req, res, next) => loginIden
       }
       authMethod = "TOTP";
     } else if (recoveryCode) {
+      if (typeof recoveryCode !== "string" || !recoveryCode.trim() || recoveryCode.length > 64) {
+        return res.status(400).json({
+          error: "INVALID_RECOVERY_CODE",
+          message: "Código de recuperação inválido ou já utilizado.",
+        });
+      }
       const userId = dbUser.id;
 
-      const isRecoveryValid = recoveryCodeRepoInstance.verifyAndConsumeCode(userId, String(recoveryCode));
+      const isRecoveryValid = recoveryCodeRepoInstance.verifyAndConsumeCode(userId, recoveryCode);
       if (!isRecoveryValid) {
         logSecurityEvent(req, {
           action: "2FA_FAILED",
@@ -3265,7 +3363,13 @@ app.post("/api/auth/verify-2fa", twoFactorLimiter, (req, res, next) => loginIden
     }
 
     if (challengedUser && challenge) {
-      verifyLoginChallenge(challenge, clientIp, true);
+      const consumedChallenge = await verifyLoginChallenge(challenge, clientIp, true);
+      if (!consumedChallenge) {
+        return res.status(401).json({
+          error: "INVALID_CREDENTIALS",
+          message: "Desafio de autenticação expirado ou já utilizado.",
+        });
+      }
     }
 
     const session = createTerminalSession(cleanUser, rememberMe !== false, "admin");
@@ -3321,7 +3425,7 @@ app.post("/api/auth/activate-2fa", twoFactorLimiter, async (req: Request, res: R
     }
 
     const config = getSecurityConfig();
-    const isCodeValid = verifyTotpToken(token, config.totpSecret);
+    const isCodeValid = await verifyTotpToken(token, config.totpSecret);
     if (!isCodeValid) {
       return res.status(400).json({
         error: "INVALID_TOTP",
@@ -3520,7 +3624,7 @@ app.post("/api/auth/reset-password", authLimiter, async (req: Request, res: Resp
     const result = await authServiceInstance.confirmPasswordReset(email, code, newPassword, clientIp);
     logSecurityEvent(req, {
       action: "PASSWORD_CHANGED",
-      actor: (email || "").trim().toLowerCase() || "unknown",
+      actor: maskSensitiveText((email || "").trim().toLowerCase()) || "unknown",
       resource: "/api/auth/reset-password",
       status: result.success ? "SUCCESS" : "FAILED",
       details: { method: "RESET_CODE", reason: result.message },
@@ -3583,7 +3687,7 @@ app.post("/api/auth/update-email", requireUserAuth, async (req: Request, res: Re
       resource: "/api/auth/update-email",
       status: result.success ? "SUCCESS" : "FAILED",
       userId: user.userId,
-      details: { newEmail, reason: result.message },
+      details: { newEmail: maskSensitiveText(newEmail.trim().toLowerCase()), reason: result.message },
     });
     if (!result.success) {
       return res.status(400).json(result);
@@ -3795,15 +3899,15 @@ app.post("/api/admin/step-up", requireAdminAuth, twoFactorLimiter, async (req: R
     let isAuthorized = false;
 
     // 1. Verificação por Código TOTP
-    if (totpCode) {
-      if (verifyTotpToken(String(totpCode), config.totpSecret)) {
+    if (typeof totpCode === "string" && totpCode.trim()) {
+      if (await verifyTotpToken(totpCode, config.totpSecret)) {
         isAuthorized = true;
       }
     }
 
-    if (!isAuthorized && password && adminUser.userId) {
+    if (!isAuthorized && typeof password === "string" && password && password.length <= 128 && adminUser.userId) {
       const dbUser = userRepoInstance.findById(adminUser.userId);
-      isAuthorized = !!dbUser && await safeComparePassword(String(password), dbUser.passwordHash);
+      isAuthorized = !!dbUser && await safeComparePassword(password, dbUser.passwordHash);
     }
 
     if (!isAuthorized) {
@@ -3820,7 +3924,7 @@ app.post("/api/admin/step-up", requireAdminAuth, twoFactorLimiter, async (req: R
       });
     }
 
-    const { token: stepUpToken, expiresIn } = createStepUpToken(adminUser.username, adminUser.userId);
+    const { token: stepUpToken, expiresIn } = createStepUpToken(adminUser.username, adminUser.userId, adminUser.sessionId);
 
     logSecurityEvent(req, {
       action: "2FA_SUCCESS",
@@ -4490,8 +4594,8 @@ app.get("/api/admin/notifications", requireAdminAuth, (req: Request, res: Respon
   }
 });
 
-// 17.5. Marcar Notificação como Lida (Requer Autenticação Administrativa)
-app.post("/api/admin/notifications/:id/read", requireAdminAuth, (req: Request, res: Response) => {
+// 17.5. Marcar Notificação como Lida (Requer Permissão Administrativa de Escrita)
+app.post("/api/admin/notifications/:id/read", requireAdminWriteAuth, (req: Request, res: Response) => {
   try {
     const notificationId = req.params.id;
     const result = authServiceInstance.markNotificationAsRead(notificationId);
@@ -4502,7 +4606,7 @@ app.post("/api/admin/notifications/:id/read", requireAdminAuth, (req: Request, r
   }
 });
 
-app.post("/api/admin/notifications/read-all", requireAdminAuth, (_req: Request, res: Response) => {
+app.post("/api/admin/notifications/read-all", requireAdminWriteAuth, (_req: Request, res: Response) => {
   try {
     new SecurityNotificationRepository(getDb().getRawDb()).markAllAsRead();
     return res.json({ success: true });
@@ -5215,6 +5319,7 @@ app.get("/api/user/avatar/:userId", requireUserAuth, (req: Request, res: Respons
     res.setHeader("Cache-Control", "private, max-age=86400");
     res.setHeader("ETag", decoded.etag);
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox;");
 
     if (req.headers["if-none-match"] === decoded.etag) {
       return res.status(304).end();
@@ -5564,9 +5669,9 @@ async function postGoogleCalendarEvent(
   return (await resp.json()) as any;
 }
 
-// 1. Google Calendar Connection Status endpoint
+// 1. Google Calendar Connection Status endpoint (restrito a administradores — evita vazar e-mail/status do admin ou disparar refresh de token por cadetes)
 app.use("/api/calendar", requireUserAuth);
-app.get("/api/calendar/status", async (_req: Request, res: Response) => {
+app.get("/api/calendar/status", requireAdminAuth, async (_req: Request, res: Response) => {
   try {
     const session = readCalendarSession();
     if (!session || (!session.access_token && !session.refresh_token)) {
@@ -7680,20 +7785,30 @@ app.get("/api/user/extension-token", requireUserAuth, (req: Request, res: Respon
       return res.status(401).json({ error: "UNAUTHORIZED", message: "Usuário não autenticado." });
     }
 
-    const forceRegenerate = req.query.regenerate === 'true' || req.query.regenerate === '1';
+    const regenerateValues = Array.isArray(req.query.regenerate)
+      ? req.query.regenerate
+      : [req.query.regenerate];
+    const wantsRegenerate = regenerateValues.some(
+      (v) => typeof v === 'string' && (v.trim().toLowerCase() === 'true' || v.trim() === '1')
+    );
+    if (wantsRegenerate) {
+      res.setHeader('Allow', 'GET');
+      return res.status(405).json({
+        error: "METHOD_NOT_ALLOWED",
+        message: "Regeneração de token não é permitida via GET. Use POST /api/user/extension-token/regenerate.",
+      });
+    }
 
     // 1. Reutiliza token persistente ativo caso ainda seja válido (armazenado criptografado em repouso)
-    if (!forceRegenerate) {
-      const parsed = readStoredExtensionToken(userId);
-      if (parsed) {
-        const validation = sessionRepoInstance.validateSession(parsed.token);
-        if (validation.valid) {
-          return res.json({
-            success: true,
-            token: parsed.token,
-            expiresAt: parsed.expiresAt || (validation.session ? Date.parse(validation.session.expiresAt) : Date.now() + 90 * 86400000),
-          });
-        }
+    const parsed = readStoredExtensionToken(userId);
+    if (parsed) {
+      const validation = sessionRepoInstance.validateSession(parsed.token);
+      if (validation.valid) {
+        return res.json({
+          success: true,
+          token: parsed.token,
+          expiresAt: parsed.expiresAt || (validation.session ? Date.parse(validation.session.expiresAt) : Date.now() + 90 * 86400000),
+        });
       }
     }
 
@@ -9881,6 +9996,7 @@ app.get("/api/exams/assets/:assetId", requireUserAuth, (req: Request, res: Respo
     const contentType = safeImageFormats[String(asset.format || 'webp').toLowerCase()] || 'image/webp';
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox;");
     res.setHeader('Cache-Control', 'private, max-age=86400');
     return res.sendFile(resolvedAssetPath);
   } catch (err: any) {
@@ -9942,6 +10058,7 @@ app.get("/api/exams/assets/file/:filename", requireUserAuth, (req: Request, res:
     };
     res.setHeader('Content-Type', mimeByExt[ext] || 'image/webp');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox;");
     res.setHeader('Cache-Control', 'private, max-age=86400');
     return res.sendFile(foundPath);
   } catch (err: any) {
@@ -10010,6 +10127,7 @@ app.get("/api/exams/:id/pages/:pageNumber/preview/image", requireUserAuth, async
     const ext = path.extname(resolvedPreviewPath).toLowerCase();
     res.setHeader('Content-Type', ext === '.webp' ? 'image/webp' : 'image/png');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox;");
     res.setHeader('Cache-Control', 'private, max-age=300');
     return res.sendFile(resolvedPreviewPath);
   } catch {

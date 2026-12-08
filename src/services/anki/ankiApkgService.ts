@@ -391,6 +391,36 @@ export class AnkiApkgService {
     }
   }
 
+  private static readZipEntryBounded(entry: JSZip.JSZipObject, maxBytes: number): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+      const stream = entry.nodeStream('nodebuffer');
+      stream.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > maxBytes) {
+          settled = true;
+          try { (stream as any).destroy?.(); } catch {}
+          reject(new Error('INVALID_APKG: entry exceeds maximum allowed uncompressed size'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks, total));
+      });
+      stream.on('error', (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+    });
+  }
+
   /**
    * Imports an official .apkg package, parsing notes, decks, cards, templates and media.
    */
@@ -417,10 +447,7 @@ export class AnkiApkgService {
     const tempDbPath = path.join(tempDir, 'import.sqlite');
 
     try {
-      const colBuffer = await colFile.async('nodebuffer');
-      if (colBuffer.length > MAX_COL_DB_BYTES) {
-        throw new Error('INVALID_APKG: collection.anki2 exceeds maximum allowed uncompressed size');
-      }
+      const colBuffer = await this.readZipEntryBounded(colFile, MAX_COL_DB_BYTES);
       const sqliteMagic = Buffer.from('SQLite format 3\0', 'ascii');
       if (colBuffer.length < sqliteMagic.length || !colBuffer.subarray(0, sqliteMagic.length).equals(sqliteMagic)) {
         throw new Error('INVALID_APKG: collection.anki2 is not a valid SQLite database');
@@ -430,82 +457,84 @@ export class AnkiApkgService {
       const DatabaseSyncClass = getSqliteDatabaseSync();
       const db = new DatabaseSyncClass(tempDbPath, { readOnly: true });
 
-      // Extract col metadata
-      const colRow = db.prepare('SELECT models, decks FROM col LIMIT 1').get() as any;
-      if (!colRow) {
-        throw new Error('INVALID_APKG: col record is empty');
-      }
-
-      let modelsObj: Record<string, any> = {};
-      let decksObj: Record<string, any> = {};
-
-      try { modelsObj = JSON.parse(colRow.models); } catch {}
-      try { decksObj = JSON.parse(colRow.decks); } catch {}
-
-      // Map deckId -> deckName
-      const deckIdToName = new Map<number, string>();
       const parsedDecks: Array<{ name: string; description?: string }> = [];
-
-      for (const [idStr, d] of Object.entries(decksObj)) {
-        const id = parseInt(idStr, 10);
-        const rawName = d.name || 'Default';
-        const cleanName = rawName.replace(/[<>]/g, '').trim().slice(0, 80) || 'Default';
-        deckIdToName.set(id, cleanName);
-        if (cleanName !== 'Default') {
-          parsedDecks.push({ name: cleanName, description: (d.desc || '').slice(0, 500) });
-        }
-      }
-
-      // Map modelId -> notetype details
-      const modelIdToNotetype = new Map<number, any>();
       const parsedNotetypes: Array<{ name: string; kind: 'standard' | 'cloze'; fields: string[]; qfmt: string; afmt: string; css: string }> = [];
-
-      for (const [idStr, m] of Object.entries(modelsObj)) {
-        const id = parseInt(idStr, 10);
-        const fields = (m.flds || []).map((f: any) => f.name || 'Field');
-        const tmpl = (m.tmpls && m.tmpls[0]) || { qfmt: '{{Front}}', afmt: '{{FrontSide}}<hr>{{Back}}' };
-        const kind: 'standard' | 'cloze' = m.type === 1 ? 'cloze' : 'standard';
-
-        const ntInfo = {
-          name: m.name || 'Basic',
-          kind,
-          fields,
-          qfmt: tmpl.qfmt || '',
-          afmt: tmpl.afmt || '',
-          css: m.css || '',
-        };
-
-        modelIdToNotetype.set(id, ntInfo);
-        parsedNotetypes.push(ntInfo);
-      }
-
-      // Extract notes and map to their target decks via cards (capped to 2000 to prevent DoS)
-      const MAX_IMPORT_NOTES = 2000;
-      const notesRows = db.prepare(`
-        SELECT n.id, n.mid, n.flds, n.tags, c.did
-        FROM notes n
-        LEFT JOIN cards c ON c.nid = n.id
-        GROUP BY n.id
-        LIMIT ?
-      `).all(MAX_IMPORT_NOTES) as any[];
-
       const parsedNotes: Array<{ deckName: string; notetypeName: string; fields: string[]; tags: string[] }> = [];
 
-      for (const row of notesRows) {
-        const nt = modelIdToNotetype.get(row.mid);
-        const deckName = deckIdToName.get(row.did) || 'Default';
-        const fields = typeof row.flds === 'string' ? row.flds.split('\x1f') : [];
-        const rawTags = typeof row.tags === 'string' ? row.tags.trim().split(/\s+/).filter(Boolean) : [];
+      try {
+        // Extract col metadata
+        const colRow = db.prepare('SELECT models, decks FROM col LIMIT 1').get() as any;
+        if (!colRow) {
+          throw new Error('INVALID_APKG: col record is empty');
+        }
 
-        parsedNotes.push({
-          deckName,
-          notetypeName: nt ? nt.name : 'Basic',
-          fields,
-          tags: rawTags,
-        });
+        let modelsObj: Record<string, any> = {};
+        let decksObj: Record<string, any> = {};
+
+        try { modelsObj = JSON.parse(colRow.models); } catch {}
+        try { decksObj = JSON.parse(colRow.decks); } catch {}
+
+        // Map deckId -> deckName
+        const deckIdToName = new Map<number, string>();
+
+        for (const [idStr, d] of Object.entries(decksObj)) {
+          const id = parseInt(idStr, 10);
+          const rawName = d.name || 'Default';
+          const cleanName = rawName.replace(/[<>]/g, '').trim().slice(0, 80) || 'Default';
+          deckIdToName.set(id, cleanName);
+          if (cleanName !== 'Default') {
+            parsedDecks.push({ name: cleanName, description: (d.desc || '').slice(0, 500) });
+          }
+        }
+
+        // Map modelId -> notetype details
+        const modelIdToNotetype = new Map<number, any>();
+
+        for (const [idStr, m] of Object.entries(modelsObj)) {
+          const id = parseInt(idStr, 10);
+          const fields = (m.flds || []).map((f: any) => f.name || 'Field');
+          const tmpl = (m.tmpls && m.tmpls[0]) || { qfmt: '{{Front}}', afmt: '{{FrontSide}}<hr>{{Back}}' };
+          const kind: 'standard' | 'cloze' = m.type === 1 ? 'cloze' : 'standard';
+
+          const ntInfo = {
+            name: m.name || 'Basic',
+            kind,
+            fields,
+            qfmt: tmpl.qfmt || '',
+            afmt: tmpl.afmt || '',
+            css: m.css || '',
+          };
+
+          modelIdToNotetype.set(id, ntInfo);
+          parsedNotetypes.push(ntInfo);
+        }
+
+        // Extract notes and map to their target decks via cards (capped to 2000 to prevent DoS)
+        const MAX_IMPORT_NOTES = 2000;
+        const notesRows = db.prepare(`
+          SELECT n.id, n.mid, n.flds, n.tags, c.did
+          FROM notes n
+          LEFT JOIN cards c ON c.nid = n.id
+          GROUP BY n.id
+          LIMIT ?
+        `).all(MAX_IMPORT_NOTES) as any[];
+
+        for (const row of notesRows) {
+          const nt = modelIdToNotetype.get(row.mid);
+          const deckName = deckIdToName.get(row.did) || 'Default';
+          const fields = typeof row.flds === 'string' ? row.flds.split('\x1f') : [];
+          const rawTags = typeof row.tags === 'string' ? row.tags.trim().split(/\s+/).filter(Boolean) : [];
+
+          parsedNotes.push({
+            deckName,
+            notetypeName: nt ? nt.name : 'Basic',
+            fields,
+            tags: rawTags,
+          });
+        }
+      } finally {
+        try { db.close(); } catch {}
       }
-
-      db.close();
 
       // Extract media (safe whitelisted extensions only, max 150 files, max 10MB each)
       const MAX_MEDIA_FILES = 150;
@@ -525,10 +554,7 @@ export class AnkiApkgService {
           if (declaredManifestSize > MAX_MEDIA_MANIFEST_BYTES) {
             throw new Error('INVALID_APKG: media manifest exceeds maximum allowed size');
           }
-          const mediaMapBuf = await mediaEntry.async('nodebuffer');
-          if (mediaMapBuf.length > MAX_MEDIA_MANIFEST_BYTES) {
-            throw new Error('INVALID_APKG: media manifest exceeds maximum allowed size');
-          }
+          const mediaMapBuf = await this.readZipEntryBounded(mediaEntry, MAX_MEDIA_MANIFEST_BYTES);
           const mediaMap: Record<string, string> = JSON.parse(mediaMapBuf.toString('utf8'));
 
           for (const [idxStr, originalFilename] of Object.entries(mediaMap)) {
@@ -543,9 +569,11 @@ export class AnkiApkgService {
             if (assetFile) {
               const declaredSize = Number((assetFile as any)._data?.uncompressedSize || 0);
               if (declaredSize > MAX_MEDIA_FILE_BYTES) continue;
-              const buffer = await assetFile.async('nodebuffer');
-              if (buffer.length <= MAX_MEDIA_FILE_BYTES) {
+              try {
+                const buffer = await this.readZipEntryBounded(assetFile, MAX_MEDIA_FILE_BYTES);
                 mediaFiles.push({ filename: safeFilename, buffer });
+              } catch {
+                // Skip oversized or malformed media entry
               }
             }
           }

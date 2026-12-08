@@ -411,11 +411,21 @@ function applyAuthSessionUpdate(payload) {
 }
 
 let isPolling = false;
+function isTrustedExtensionSender(sender) {
+  if (!sender) return false;
+  if (typeof sender.id === 'string' && typeof chrome !== 'undefined' && chrome.runtime && sender.id === chrome.runtime.id && !sender.tab) {
+    return true;
+  }
+  const url = sender.url || sender.tab?.url || '';
+  return Boolean(normalizeAllowedServerUrl(url));
+}
+
 function pollServerStatus() {
   if (isPolling || pendingTimerWrites) return;
   chrome.storage.local.get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.TIMER, STORAGE_KEYS.SERVER_OFFSET], (res) => {
     const settings = res[STORAGE_KEYS.SETTINGS] || {};
-    if (!settings.serverUrl || !settings.token) return;
+    const safeServerUrl = normalizeAllowedServerUrl(settings.serverUrl);
+    if (!safeServerUrl || !settings.token) return;
 
     if (typeof res[STORAGE_KEYS.SERVER_OFFSET] === 'number') {
       serverOffset = res[STORAGE_KEYS.SERVER_OFFSET];
@@ -423,7 +433,7 @@ function pollServerStatus() {
 
     isPolling = true;
     const revision = timerRevision;
-    fetch(`${settings.serverUrl}/api/timer/status`, {
+    fetch(`${safeServerUrl}/api/timer/status`, {
       headers: { Authorization: `Bearer ${settings.token}` },
     })
       .then((r) => (r.ok ? r.json() : null))
@@ -535,7 +545,9 @@ chrome.runtime.onConnect.addListener((port) => {
       } else if (msg.type === 'WEB_TIMER_UPDATE') {
         applyWebTimerUpdate(msg.payload);
       } else if (msg.type === 'AUTH_SESSION_UPDATE') {
-        applyAuthSessionUpdate(msg.payload);
+        if (isTrustedExtensionSender(port.sender)) {
+          applyAuthSessionUpdate(msg.payload);
+        }
       }
     });
   }
@@ -573,8 +585,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (type === 'AUTH_SESSION_UPDATE') {
-    applyAuthSessionUpdate(payload);
-    sendResponse({ success: true });
+    if (isTrustedExtensionSender(sender)) {
+      applyAuthSessionUpdate(payload);
+      sendResponse({ success: true });
+    } else {
+      sendResponse({ success: false, error: 'UNTRUSTED_ORIGIN' });
+    }
     return true;
   }
 
@@ -630,9 +646,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         broadcastToWeb(newTimer);
         sendResponse({ success: true, timer: newTimer, serverOffset });
 
-        // Sincroniza com o backend se houver token
-        if (settings.serverUrl && settings.token) {
-          writeTimer(`${settings.serverUrl}/api/timer/start`, {
+        // Sincroniza com o backend se houver token e origem permitida
+        const safeStartUrl = normalizeAllowedServerUrl(settings.serverUrl);
+        if (safeStartUrl && settings.token) {
+          writeTimer(`${safeStartUrl}/api/timer/start`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -710,8 +727,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         broadcastToWeb(newTimer);
         sendResponse({ success: true, timer: newTimer, serverOffset });
 
-        if (settings.serverUrl && settings.token) {
-          writeTimer(`${settings.serverUrl}/api/timer/pause`, {
+        const safePauseUrl = normalizeAllowedServerUrl(settings.serverUrl);
+        if (safePauseUrl && settings.token) {
+          writeTimer(`${safePauseUrl}/api/timer/pause`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -779,8 +797,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         broadcastToWeb(newTimer);
         sendResponse({ success: true, timer: newTimer, serverOffset });
 
-        if (settings.serverUrl && settings.token) {
-          writeTimer(`${settings.serverUrl}/api/timer/reset`, {
+        const safeResetUrl = normalizeAllowedServerUrl(settings.serverUrl);
+        if (safeResetUrl && settings.token) {
+          writeTimer(`${safeResetUrl}/api/timer/reset`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

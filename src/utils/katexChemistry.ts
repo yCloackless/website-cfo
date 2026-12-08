@@ -14,11 +14,17 @@ export const KATEX_MACROS: Record<string, string> = {
   '&': '\\&',
 };
 
+export const KATEX_SECURITY_LIMITS = {
+  trust: false,
+  maxSize: 10,
+  maxExpand: 200,
+} as const;
+
 export const KATEX_SAFE_OPTIONS = {
   throwOnError: false,
   output: 'htmlAndMathml' as const,
   strict: false,
-  trust: false,
+  ...KATEX_SECURITY_LIMITS,
   macros: KATEX_MACROS,
 };
 
@@ -103,6 +109,7 @@ export function renderKatexToString(rawMath: string, displayMode = false): strin
   try {
     const html = katex.renderToString(sanitized, {
       ...KATEX_SAFE_OPTIONS,
+      macros: { ...KATEX_MACROS },
       displayMode,
     });
 
@@ -112,6 +119,7 @@ export function renderKatexToString(rawMath: string, displayMode = false): strin
       // Try rendering with basic escaping as a secondary fallback
       const cleanFallback = katex.renderToString(`\\text{${escapeLatexText(rawMath)}}`, {
         ...KATEX_SAFE_OPTIONS,
+        macros: { ...KATEX_MACROS },
         displayMode,
       });
       return cleanFallback;
@@ -123,6 +131,7 @@ export function renderKatexToString(rawMath: string, displayMode = false): strin
     try {
       return katex.renderToString(`\\text{${escapeLatexText(rawMath)}}`, {
         ...KATEX_SAFE_OPTIONS,
+        macros: { ...KATEX_MACROS },
         displayMode,
       });
     } catch {

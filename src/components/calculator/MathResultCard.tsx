@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import katex from 'katex';
+import { KATEX_SECURITY_LIMITS } from '../../utils/katexChemistry';
 import {
   Check,
   ChevronDown,
@@ -28,11 +29,13 @@ function escapeHtml(raw: string): string {
 
 function renderKatexHtml(latex: string, displayMode = true): string {
   try {
+    // Do not apply chemistry KATEX_MACROS ('&': '\\&') here: math matrices/cases rely on '&' alignment.
     return katex.renderToString(latex || '', {
+      ...KATEX_SECURITY_LIMITS,
+      macros: {},
       displayMode,
       throwOnError: false,
       strict: false,
-      trust: false,
     });
   } catch {
     return escapeHtml(latex);

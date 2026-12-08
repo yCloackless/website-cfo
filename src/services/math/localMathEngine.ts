@@ -52,7 +52,38 @@ for (const fnName of DISABLED_MATH_FUNCTIONS) {
   if (fnName === 'parse' || fnName === 'compile' || fnName === 'evaluate') continue;
   runtimeDisabledOverrides[fnName] = disabledOverrides[fnName];
 }
-math.import(runtimeDisabledOverrides, { override: true });
+// Strict allowlist of safe mathematical functions callable in mathjs evaluation.
+const ALLOWED_MATH_FUNCTIONS = new Set<string>([
+  'abs', 'acos', 'acosh', 'acot', 'acsc', 'asec', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
+  'cbrt', 'ceil', 'combinations', 'cos', 'cosh', 'cot', 'csc', 'cross', 'det', 'dot',
+  'exp', 'expm1', 'factorial', 'floor', 'gcd', 'hypot', 'inv', 'lcm', 'ln', 'log', 'log10', 'log2',
+  'max', 'mean', 'median', 'min', 'mod', 'norm', 'nthRoot', 'pow', 'round', 'sec', 'sign',
+  'sin', 'sinh', 'sqrt', 'std', 'sum', 'tan', 'tanh', 'trace', 'transpose', 'variance',
+]);
+
+const originalFactorial = math.factorial;
+const originalCombinations = math.combinations;
+math.import(
+  {
+    ...runtimeDisabledOverrides,
+    config: () => {
+      throw new Error('Function config is disabled');
+    },
+    factorial: (n: number) => {
+      if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 170) {
+        throw new Error('MATH_FACTORIAL_OVERFLOW');
+      }
+      return originalFactorial(n);
+    },
+    combinations: (n: number, k: number) => {
+      if (typeof n !== 'number' || typeof k !== 'number' || !Number.isInteger(n) || !Number.isInteger(k) || n < 0 || k < 0 || n > 170 || k > n) {
+        throw new Error('MATH_COMBINATIONS_OVERFLOW');
+      }
+      return originalCombinations(n, k);
+    },
+  },
+  { override: true }
+);
 
 const DISALLOWED_AST_TYPES = new Set([
   'AssignmentNode',
@@ -86,7 +117,7 @@ function assertSafeMathAst(expr: string, allowAssignment = false): void {
     }
     if (node.type === 'FunctionNode') {
       const fnName = String((node as any).fn?.name || '');
-      if (DISALLOWED_CALLS.has(fnName)) {
+      if (!fnName || DISALLOWED_CALLS.has(fnName) || !ALLOWED_MATH_FUNCTIONS.has(fnName)) {
         throw new Error('MATH_DISABLED_FUNCTION');
       }
     }
@@ -97,6 +128,25 @@ function assertSafeMathAst(expr: string, allowAssignment = false): void {
       }
     }
   });
+}
+
+const DISALLOWED_SYMBOLIC_FUNCTIONS =
+  /\b(?:sum|prod|taylor|expand|factor|defint|integrate|diff|solve|solveEquations|partfrac|laplace|ilt|matrix|vector|matget|vecget|invert|determinant|dot|cross|factorial|resize|random|randomInt|zeros|ones|range|kron|eval|evaluate|import|config)\s*\(/i;
+
+function assertSafeSymbolicComplexity(expr: string, maxSymbolicExponent = 20): void {
+  if (DISALLOWED_SYMBOLIC_FUNCTIONS.test(expr)) {
+    throw new Error('MATH_SYMBOLIC_FUNCTION_NOT_ALLOWED');
+  }
+  // Prevent synchronous event-loop freezes in nerdamer (e.g. /expandir (x+1)^500 or /fatorar x^500-1)
+  const expMatches = expr.matchAll(/\^\s*\(?(-?\d+(?:\.\d+)?)\)?/g);
+  for (const m of expMatches) {
+    if (Math.abs(Number(m[1])) > maxSymbolicExponent) {
+      throw new Error('MATH_SYMBOLIC_EXPONENT_TOO_LARGE');
+    }
+  }
+  if (/\^[^,;]*\^/.test(expr)) {
+    throw new Error('MATH_SYMBOLIC_NESTED_POWER');
+  }
 }
 
 function safeEvaluate(expr: string): any {
@@ -293,14 +343,15 @@ function formatScientific(val: number): string | undefined {
   return undefined;
 }
 
-function failResponse(input: string, error: string, command?: string): MathSolveResponse {
+function failResponse(input: string, error: string, command?: string, skipParse = false): MathSolveResponse {
+  const safeRaw = typeof input === 'string' ? input.slice(0, MAX_INPUT_LENGTH) : '';
   return {
     ok: false,
     source: 'local',
     sourceLabel: SOURCE_LABEL,
     command,
-    input,
-    inputLatex: safeToTex(input),
+    input: safeRaw,
+    inputLatex: skipParse ? safeRaw : safeToTex(safeRaw),
     exactResult: '',
     exactResultLatex: '',
     steps: [],
@@ -325,6 +376,7 @@ function solveLinearSystem(body: string, originalInput: string, command?: string
   }
 
   try {
+    assertSafeSymbolicComplexity(body, 12);
     const solutionObj = (nerdamer as any).solveSystem(equations);
     const solText = String(solutionObj?.toString?.() ?? '');
     // nerdamer 2.0 returns e.g. "[{x => 6, y => 4}]"
@@ -375,6 +427,7 @@ function solveEquation(body: string, originalInput: string, command?: string): M
   const normalizedExpr = `(${lhs}) - (${rhs})`;
 
   try {
+    assertSafeSymbolicComplexity(body, 12);
     const expanded = nerdamer(normalizedExpr).expand().text();
     const solved = nerdamer.solve(body, varName);
     const rawText = solved.text().replace(/^[\[{]|[\]}]$/g, '');
@@ -458,7 +511,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
 
   const validation = validateMathInput(inputToValidate);
   if (!validation.valid) {
-    return failResponse(rawInput, validation.error || 'Entrada inválida.', validation.command);
+    return failResponse(rawInput, validation.error || 'Entrada inválida.', validation.command, true);
   }
 
   const { normalized, command } = validation;
@@ -473,6 +526,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
     const [exprPart, varPart] = normalized.split(',').map((s) => s.trim());
     const varName = varPart || detectMainVariable(exprPart);
     try {
+      assertSafeSymbolicComplexity(exprPart, 20);
       const result = nerdamer.diff(exprPart, varName);
       return {
         ok: true,
@@ -501,6 +555,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
     const [exprPart, varPart] = normalized.split(',').map((s) => s.trim());
     const varName = varPart || detectMainVariable(exprPart);
     try {
+      assertSafeSymbolicComplexity(exprPart, 15);
       const result = nerdamer.integrate(exprPart, varName);
       return {
         ok: true,
@@ -532,6 +587,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
     }
     const [exprPart, varPart, pointPart] = parts;
     try {
+      assertSafeSymbolicComplexity(exprPart, 15);
       const result = nerdamer(`limit(${exprPart}, ${varPart}, ${pointPart})`);
       const text = result.text();
       if (/Infinity|NaN/i.test(text) && !/oo/i.test(pointPart)) {
@@ -563,6 +619,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
   // 5. Factor / Expand
   if (command === '/fatorar') {
     try {
+      assertSafeSymbolicComplexity(normalized, 15);
       const result = nerdamer(normalized).factor();
       const resTex = nerdamerToTex(result, result.text());
       return {
@@ -589,6 +646,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
 
   if (command === '/expandir') {
     try {
+      assertSafeSymbolicComplexity(normalized, 15);
       const result = nerdamer(normalized).expand();
       const resTex = nerdamerToTex(result, result.text());
       return {
@@ -699,7 +757,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
   try {
     // Try symbolic first if expression has free variables
     const hasVariable = /[a-zA-Z]/.test(
-      normalized.replace(/\b(?:sin|cos|tan|sec|csc|cot|asin|acos|atan|sqrt|log|ln|exp|abs|pi|e)\b/gi, '')
+      normalized.replace(/\b(?:sin|cos|tan|sec|csc|cot|asin|acos|atan|sinh|cosh|tanh|sqrt|cbrt|log|log10|log2|ln|exp|abs|floor|ceil|round|sign|min|max|gcd|lcm|mod|pow|hypot|factorial|combinations|pi|e)\b/gi, '')
     );
 
     if (!hasVariable) {
@@ -749,6 +807,8 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
     }
 
     // Symbolic simplification
+    assertSafeMathAst(normalized);
+    assertSafeSymbolicComplexity(normalized, 15);
     const simplified = nerdamer(normalized);
     const simpTex = nerdamerToTex(simplified, simplified.text());
     return {

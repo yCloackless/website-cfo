@@ -80,9 +80,13 @@ function buildAadV3(context: string): Buffer {
   return Buffer.from(`v3|aes-256-gcm|${context}`, 'utf8');
 }
 
+function normalizeContext(context?: string): string {
+  return String(context || 'default').slice(0, 128);
+}
+
 export function encryptStoredJson(value: unknown, context: string = 'default'): string {
   const [primarySecret] = getCandidateSecrets();
-  const safeContext = String(context || 'default').slice(0, 128);
+  const safeContext = normalizeContext(context);
   const salt = crypto.randomBytes(32);
   const iv = crypto.randomBytes(12);
   const key = deriveRecordKeyV3(primarySecret, salt, safeContext);
@@ -101,9 +105,16 @@ export function encryptStoredJson(value: unknown, context: string = 'default'): 
   });
 }
 
-export function decryptStoredJson<T>(raw: string, expectedContext?: string): { value: T; legacy: boolean } {
+export function decryptStoredJson<T>(
+  raw: string,
+  expectedContext?: string,
+  options?: { strictV3?: boolean; allowDefaultContextFallback?: boolean }
+): { value: T; legacy: boolean } {
   const parsed = JSON.parse(raw);
   const version = parsed?.version;
+  if (options?.strictV3 && version !== 3) {
+    throw new Error('STORED_JSON_STRICT_V3_REQUIRED');
+  }
   if (version !== 1 && version !== 2 && version !== 3) {
     return { value: parsed as T, legacy: true };
   }
@@ -122,6 +133,7 @@ export function decryptStoredJson<T>(raw: string, expectedContext?: string): { v
 
   let salt: Buffer | null = null;
   let aadContext = 'default';
+  let contextMigrated = false;
   if (version === 3) {
     if (parsed.algorithm !== 'aes-256-gcm' || typeof parsed.salt !== 'string') {
       throw new Error('Payload criptografado v3 inválido: algoritmo ou salt ausente.');
@@ -131,8 +143,15 @@ export function decryptStoredJson<T>(raw: string, expectedContext?: string): { v
       throw new Error('Payload criptografado v3 inválido: tamanho de salt incompatível.');
     }
     aadContext = typeof parsed.aad === 'string' && parsed.aad ? parsed.aad : 'default';
-    if (expectedContext && aadContext !== expectedContext) {
-      throw new Error('STORED_JSON_CONTEXT_MISMATCH');
+    if (expectedContext) {
+      const normalizedExpected = normalizeContext(expectedContext);
+      if (aadContext !== normalizedExpected) {
+        if (options?.allowDefaultContextFallback && aadContext === 'default') {
+          contextMigrated = true;
+        } else {
+          throw new Error('STORED_JSON_CONTEXT_MISMATCH');
+        }
+      }
     }
   }
 
@@ -150,7 +169,7 @@ export function decryptStoredJson<T>(raw: string, expectedContext?: string): { v
       }
       decipher.setAuthTag(tag);
       const clear = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-      return { value: JSON.parse(clear) as T, legacy: version !== 3 || i > 0 };
+      return { value: JSON.parse(clear) as T, legacy: version !== 3 || i > 0 || contextMigrated };
     } catch (err) {
       lastError = err;
     }
@@ -183,6 +202,6 @@ export function decryptField(stored: string, context: string): string {
     return stored;
   }
   const payload = stored.slice(ENCRYPTED_FIELD_PREFIX.length);
-  const { value } = decryptStoredJson<string>(payload, context);
+  const { value } = decryptStoredJson<string>(payload, context, { strictV3: true });
   return typeof value === 'string' ? value : '';
 }

@@ -154,10 +154,17 @@ export class UserRepository {
   }
 
   public findByEmailPrefix(prefix: string): DbUser | null {
+    const clean = typeof prefix === 'string' ? prefix.toLowerCase().trim() : '';
+    if (!clean || clean.length > 128 || /[@%\\\s\x00-\x1f]/.test(clean)) {
+      return null;
+    }
+    const escaped = clean.replace(/[\\%_]/g, '\\$&');
     const row = this.db
-      .prepare("SELECT * FROM users WHERE email LIKE ? AND status = 'active' LIMIT 1")
-      .get(`${prefix.toLowerCase().trim()}@%`) as any;
-    if (!row) return null;
+      .prepare("SELECT * FROM users WHERE LOWER(email) LIKE ? ESCAPE '\\' AND status = 'active' LIMIT 1")
+      .get(`${escaped}@%`) as any;
+    if (!row || typeof row.email !== 'string' || row.email.toLowerCase().split('@')[0] !== clean) {
+      return null;
+    }
     return this.mapUser(row);
   }
 
@@ -1663,9 +1670,18 @@ export class RecoveryCodeRepository {
 }
 
 export class UserStateRepository {
+  private static readonly SAFE_KEY_PATTERN = /^[A-Za-z0-9_]{1,160}$/;
+
   constructor(private db: DatabaseSync) {}
 
+  private assertSafeKey(key: string): void {
+    if (typeof key !== 'string' || !UserStateRepository.SAFE_KEY_PATTERN.test(key)) {
+      throw new Error('INVALID_USER_STATE_KEY');
+    }
+  }
+
   public getValue(userId: string, key: string): string | null {
+    this.assertSafeKey(key);
     const isPostgres = Boolean((this.db as any)?.isPostgres);
     const query = isPostgres
       ? 'SELECT payload_json::jsonb ->> ? AS value FROM user_state_snapshots WHERE user_id = ?'
@@ -1675,6 +1691,7 @@ export class UserStateRepository {
   }
 
   public upsertValue(userId: string, key: string, value: string): string {
+    this.assertSafeKey(key);
     const now = new Date().toISOString();
     const isPostgres = Boolean((this.db as any)?.isPostgres);
     const updatedPayload = isPostgres
@@ -2932,9 +2949,10 @@ export class QuestionAssetRepository {
   }
 
   public findByFilename(filename: string): DbQuestionAsset[] {
+    const escaped = filename.replace(/[\\%_]/g, '\\$&');
     const rows = this.db
-      .prepare('SELECT * FROM question_assets WHERE file_path LIKE ? OR file_path LIKE ? ORDER BY created_at ASC')
-      .all(`%/${filename}`, `%\\${filename}`) as any[];
+      .prepare("SELECT * FROM question_assets WHERE file_path LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\' ORDER BY created_at ASC")
+      .all(`%/${escaped}`, `%\\\\${escaped}`) as any[];
     return rows.map((r) => this.mapAsset(r));
   }
 
