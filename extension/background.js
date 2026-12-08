@@ -56,7 +56,13 @@ function writeTimer(url, options, retryTransientFailure = false) {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timeoutId = controller ? setTimeout(() => controller.abort(), 6000) : null;
         try {
-          response = await fetch(url, { ...options, signal: controller?.signal });
+          response = await fetch(url, {
+            ...options,
+            redirect: 'error',
+            cache: 'no-store',
+            credentials: 'omit',
+            signal: controller?.signal,
+          });
         } finally {
           if (timeoutId) clearTimeout(timeoutId);
         }
@@ -242,7 +248,7 @@ function broadcastToWeb(timerState) {
       chrome.tabs.query({ url: ALLOWED_TAB_URL_PATTERNS }, (tabs) => {
         if (chrome.runtime.lastError || !tabs) return;
         for (const tab of tabs) {
-          if (!tab.id) continue;
+          if (!tab.id || (tab.url && !normalizeAllowedServerUrl(tab.url))) continue;
           try {
             chrome.tabs.sendMessage(
               tab.id,
@@ -388,8 +394,10 @@ function applyWebTimerUpdate(web) {
 }
 
 function applyAuthSessionUpdate(payload) {
-  const { token, serverUrl } = payload || {};
-  if (token && typeof token === 'string' && token !== 'cookie') {
+  const rawToken = payload?.token;
+  const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+  const serverUrl = payload?.serverUrl;
+  if (token && token !== 'cookie' && !/[\s\r\n\0]/.test(token)) {
     const validatedUrl = normalizeAllowedServerUrl(serverUrl);
     chrome.storage.local.get([STORAGE_KEYS.SETTINGS], (res) => {
       const prevSettings = res[STORAGE_KEYS.SETTINGS] || {};
@@ -413,11 +421,19 @@ function applyAuthSessionUpdate(payload) {
 let isPolling = false;
 function isTrustedExtensionSender(sender) {
   if (!sender) return false;
-  if (typeof sender.id === 'string' && typeof chrome !== 'undefined' && chrome.runtime && sender.id === chrome.runtime.id && !sender.tab) {
+  const hasRuntimeId = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.id === 'string';
+  if (hasRuntimeId && sender.id && sender.id !== chrome.runtime.id) return false;
+  if (typeof sender.id === 'string' && hasRuntimeId && sender.id === chrome.runtime.id && !sender.tab) {
     return true;
   }
   const url = sender.url || sender.tab?.url || '';
   return Boolean(normalizeAllowedServerUrl(url));
+}
+
+function isTrustedRuntimeCaller(sender) {
+  const hasRuntimeId = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.id === 'string';
+  if (!hasRuntimeId) return true;
+  return isTrustedExtensionSender(sender);
 }
 
 function pollServerStatus() {
@@ -435,6 +451,9 @@ function pollServerStatus() {
     const revision = timerRevision;
     fetch(`${safeServerUrl}/api/timer/status`, {
       headers: { Authorization: `Bearer ${settings.token}` },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((cloud) => {
@@ -520,6 +539,10 @@ setInterval(pollServerStatus, 12000);
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === 'cfo-web-bridge') {
+    if (!isTrustedRuntimeCaller(port.sender)) {
+      try { port.disconnect(); } catch {}
+      return;
+    }
     webBridgePorts.add(port);
 
     port.onDisconnect.addListener(() => {
@@ -543,7 +566,9 @@ chrome.runtime.onConnect.addListener((port) => {
           }
         });
       } else if (msg.type === 'WEB_TIMER_UPDATE') {
-        applyWebTimerUpdate(msg.payload);
+        if (isTrustedRuntimeCaller(port.sender)) {
+          applyWebTimerUpdate(msg.payload);
+        }
       } else if (msg.type === 'AUTH_SESSION_UPDATE') {
         if (isTrustedExtensionSender(port.sender)) {
           applyAuthSessionUpdate(msg.payload);
@@ -576,9 +601,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Comunicação com o popup e content script via runtime message
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== 'object') return;
   const { type, payload } = message;
 
   if (type === 'WEB_TIMER_UPDATE') {
+    if (!isTrustedRuntimeCaller(sender)) {
+      sendResponse({ success: false, error: 'UNTRUSTED_ORIGIN' });
+      return true;
+    }
     applyWebTimerUpdate(payload);
     sendResponse({ success: true });
     return true;

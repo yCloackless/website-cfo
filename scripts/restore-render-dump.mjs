@@ -4,9 +4,14 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-const dumpDir = 'C:/Users/renas/Downloads/2026-10-10T04_23Z/cfo_app_dev';
+const dumpDir = process.env.RENDER_DUMP_DIR || 'C:/Users/renas/Downloads/2026-10-10T04_23Z/cfo_app_dev';
 const tablesMetaPath = 'scripts/dump-tables.json';
 const tocPath = path.join(dumpDir, 'toc.dat');
+const quoteIdent = (name) => {
+  const clean = String(name).replace(/^"+|"+$/g, '').trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(clean)) throw new Error(`INVALID_IDENTIFIER: ${name}`);
+  return `"${clean}"`;
+};
 
 const targetUrl = process.env.TARGET_DATABASE_URL || process.env.SUPABASE_DATABASE_URL || process.argv[2];
 
@@ -85,8 +90,11 @@ async function restore() {
     let totalRowsImported = 0;
 
     for (const item of tables) {
-      const filePath = path.join(dumpDir, item.file);
-      if (!fs.existsSync(filePath)) continue;
+      if (typeof item.file !== 'string' || path.basename(item.file) !== item.file || !/^[\w.-]+$/.test(item.file)) {
+        throw new Error(`INVALID_DUMP_FILE: ${item.file}`);
+      }
+      const filePath = path.resolve(dumpDir, item.file);
+      if (!filePath.startsWith(path.resolve(dumpDir) + path.sep) || !fs.existsSync(filePath)) continue;
 
       const content = fs.readFileSync(filePath, 'utf-8');
       const lines = content
@@ -96,8 +104,10 @@ async function restore() {
 
       if (lines.length === 0) continue;
 
+      const safeTable = quoteIdent(item.table);
       const colNames = item.columns.split(',').map((c) => c.trim());
-      const BATCH_SIZE = 200;
+      const safeCols = colNames.map(quoteIdent).join(', ');
+      const BATCH_SIZE = Math.max(1, Math.min(200, Math.floor(60000 / Math.max(1, colNames.length))));
 
       for (let i = 0; i < lines.length; i += BATCH_SIZE) {
         const batchLines = lines.slice(i, i + BATCH_SIZE);
@@ -115,7 +125,7 @@ async function restore() {
         }
 
         const insertSql = `
-          INSERT INTO "public"."${item.table}" (${item.columns})
+          INSERT INTO "public".${safeTable} (${safeCols})
           VALUES ${valuePlaceholders.join(', ')}
         `;
 
@@ -148,6 +158,7 @@ async function restore() {
       await client.query('ROLLBACK');
     } catch (e) {}
     console.error('RESTORE_FAILED:', err instanceof Error ? err.message : 'unknown error');
+    process.exitCode = 1;
   } finally {
     client.release();
     await pool.end();

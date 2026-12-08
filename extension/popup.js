@@ -55,7 +55,10 @@ const storage = {
     }
     for (const [k, v] of Object.entries(items)) {
       try {
-        localStorage.setItem(k, JSON.stringify(v));
+        const sanitized = k === 'cfo_ext_settings' && v && typeof v === 'object'
+          ? { serverUrl: v.serverUrl || '' }
+          : v;
+        localStorage.setItem(k, JSON.stringify(sanitized));
       } catch {
         /* fallback ignore */
       }
@@ -474,6 +477,9 @@ function persistLevelingState(snapshot = state.leveling) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${state.settings.token}`,
       },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
       body: JSON.stringify(savedSnapshot),
     });
     if (!response.ok) throw new Error('Falha ao sincronizar nivelamento');
@@ -545,6 +551,9 @@ async function fetchLevelingFromCloud(allowApply = false) {
   try {
     const response = await fetch(`${safeUrl}/api/leveling/session?client=extension`, {
       headers: { Authorization: `Bearer ${state.settings.token}` },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
     });
     if (!response.ok) return;
     const data = await response.json();
@@ -603,7 +612,7 @@ function broadcastToWebTabs(timerState) {
     chrome.tabs.query({ url: ALLOWED_TAB_URL_PATTERNS }, (tabs) => {
       if (chrome.runtime.lastError || !tabs) return;
       for (const tab of tabs) {
-        if (!tab.id) continue;
+        if (!tab.id || (tab.url && !normalizeAllowedServerUrl(tab.url))) continue;
         try {
           chrome.tabs.sendMessage(
             tab.id,
@@ -770,6 +779,9 @@ if (els.timerSubject) {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${state.settings.token}`,
         },
+        redirect: 'error',
+        cache: 'no-store',
+        credentials: 'omit',
         body: JSON.stringify({ subjectId, subjectName }),
       }).catch(() => {});
     }
@@ -837,6 +849,9 @@ els.btnTimerReset.addEventListener('click', async () => {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${state.settings.token}`,
       },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
     }).catch(() => {});
   }
 });
@@ -869,6 +884,9 @@ els.btnTimerSave.addEventListener('click', async () => {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${state.settings.token}`,
       },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
       body: JSON.stringify({
         subjectId,
         subjectName,
@@ -932,6 +950,14 @@ els.formSettings.addEventListener('submit', async (event) => {
     return;
   }
 
+  if (!token || /[\s\r\n\0]/.test(token)) {
+    setConnectionStatus('error');
+    els.settingsFeedback.className = 'feedback-msg error';
+    els.settingsFeedback.textContent = 'Token inválido. Cole o token sem espaços ou quebras de linha.';
+    showToast('Token inválido.', 'error');
+    return;
+  }
+
   els.settingsFeedback.className = 'feedback-msg';
   els.settingsFeedback.textContent = 'Testando conexão com o servidor…';
   els.saveSettings.disabled = true;
@@ -940,6 +966,9 @@ els.formSettings.addEventListener('submit', async (event) => {
   try {
     const response = await fetch(`${url}/api/timer/status`, {
       headers: { Authorization: `Bearer ${token}` },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
     });
     if (!response.ok) throw new Error('server response');
 
@@ -1055,6 +1084,9 @@ async function initPopup() {
     const revision = timerRevision;
     fetch(`${safeInitUrl}/api/timer/status`, {
       headers: { Authorization: `Bearer ${state.settings.token}` },
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
     })
       .then(async (response) => {
         if (!response.ok) throw new Error('status error');

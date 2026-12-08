@@ -90,6 +90,7 @@
   // Escuta mensagens recebidas via chrome.runtime.onMessage (caso enviadas fora do port)
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) return;
       if (message && message.type === 'EXTENSION_TIMER_SYNC') {
         dispatchToWeb(message.payload);
         if (typeof sendResponse === 'function') {
@@ -113,6 +114,8 @@
     'https://cfo-oficial-agorasim.onrender.com',
   ]);
   function isAllowedAuthOrigin() {
+    const proto = window.location.protocol;
+    if (proto !== 'http:' && proto !== 'https:') return false;
     const origin = window.location.origin;
     if (ALLOWED_AUTH_ORIGINS.has(origin)) return true;
     const host = window.location.hostname;
@@ -124,11 +127,11 @@
     if (!isAllowedAuthOrigin()) return;
     try {
       const session = window.localStorage.getItem('cfo_terminal_session');
-      if (session && session !== 'cookie') {
+      if (typeof session === 'string' && session.trim() && session !== 'cookie' && !/[\s\r\n\0]/.test(session.trim())) {
         sendToBackground({
           type: 'AUTH_SESSION_UPDATE',
           payload: {
-            token: session,
+            token: session.trim(),
             serverUrl: window.location.origin,
           },
         });
@@ -145,12 +148,13 @@
       fetch('/api/user/extension-token', { credentials: 'include' })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
-          if (data && data.token) {
+          const nextToken = typeof data?.token === 'string' ? data.token.trim() : '';
+          if (nextToken && nextToken !== 'cookie' && !/[\s\r\n\0]/.test(nextToken)) {
             lastTokenSyncTime = Date.now();
             sendToBackground({
               type: 'AUTH_SESSION_UPDATE',
               payload: {
-                token: data.token,
+                token: nextToken,
                 serverUrl: window.location.origin,
               },
             });
@@ -174,6 +178,7 @@
   // 1. Listener via window.postMessage
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
+    if (event.origin === 'null' || (event.origin && event.origin !== window.location.origin)) return;
 
     if (event.data.source === 'cfo-web' && event.data.type === 'TIMER_SYNC_FROM_WEB') {
       handleWebTimerEvent(event.data.payload);

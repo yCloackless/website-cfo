@@ -8,13 +8,14 @@ async function packageExtension() {
   const targetZipPath = path.resolve(process.cwd(), 'public', 'cfo-extensao-cbmerj.zip');
 
   function addDirectory(dirPath, folderNode) {
-    const items = fs.readdirSync(dirPath);
+    const items = fs.readdirSync(dirPath).sort();
     for (const item of items) {
       const fullPath = path.join(dirPath, item);
-      const stat = fs.statSync(fullPath);
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         addDirectory(fullPath, folderNode ? folderNode.folder(item) : zip.folder(item));
-      } else {
+      } else if (stat.isFile()) {
         const content = fs.readFileSync(fullPath);
         if (folderNode) {
           folderNode.file(item, content);

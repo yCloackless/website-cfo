@@ -17,6 +17,11 @@ if [[ -z "$DOMAIN" ]]; then
   exit 1
 fi
 
+if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
+  echo "Erro: dominio invalido: $DOMAIN" >&2
+  exit 2
+fi
+
 # Cores (desativa em ambientes sem TTY)
 if [[ -t 1 ]]; then
   RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -47,13 +52,15 @@ CF_CIDRS=(
 
 is_cloudflare_ip() {
   local ip="$1"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
   IFS='.' read -r i1 i2 i3 i4 <<< "$ip" 2>/dev/null || return 1
-  local ip_int=$(( (i1<<24) + (i2<<16) + (i3<<8) + i4 ))
+  (( 10#$i1 <= 255 && 10#$i2 <= 255 && 10#$i3 <= 255 && 10#$i4 <= 255 )) || return 1
+  local ip_int=$(( (10#$i1<<24) + (10#$i2<<16) + (10#$i3<<8) + 10#$i4 ))
 
   for cidr in "${CF_CIDRS[@]}"; do
     IFS='/' read -r base_ip prefix_len <<< "$cidr"
     IFS='.' read -r b1 b2 b3 b4 <<< "$base_ip"
-    local base_int=$(( (b1<<24) + (b2<<16) + (b3<<8) + b4 ))
+    local base_int=$(( (10#$b1<<24) + (10#$b2<<16) + (10#$b3<<8) + 10#$b4 ))
     local mask=$(( 0xFFFFFFFF << (32 - prefix_len) & 0xFFFFFFFF ))
     if (( (ip_int & mask) == (base_int & mask) )); then
       return 0
@@ -73,14 +80,14 @@ AAAA_RECORDS=$(dig +short AAAA "$DOMAIN" 2>/dev/null | grep -E ':' | head -5 || 
 
 if [[ -z "$A_RECORDS" && -z "$AAAA_RECORDS" ]]; then
   echo -e "  $WARN Nenhum A/AAAA record encontrado para $DOMAIN"
-  ((ISSUES++))
+  ISSUES=$((ISSUES + 1))
 else
   for ip in $A_RECORDS; do
     if is_cloudflare_ip "$ip"; then
       echo -e "  $PASS $DOMAIN → $ip (IP Cloudflare OK)"
     else
       echo -e "  $FAIL $DOMAIN → $ip (IP NAO E CLOUDFLARE — potencial vazamento!)"
-      ((ISSUES++))
+      ISSUES=$((ISSUES + 1))
     fi
   done
   for ip6 in $AAAA_RECORDS; do
@@ -104,7 +111,7 @@ for sub in "${LEGACY_SUBS[@]}"; do
       echo -e "  $PASS $fqdn → $sub_ip (Cloudflare OK)"
     else
       echo -e "  $FAIL $fqdn → $sub_ip (IP EXPOSTO — nao esta atras da Cloudflare)"
-      ((ISSUES++))
+      ISSUES=$((ISSUES + 1))
     fi
   fi
 done
@@ -120,14 +127,15 @@ MX_RECORDS=$(dig +short MX "$DOMAIN" 2>/dev/null | head -5 || true)
 if [[ -z "$MX_RECORDS" ]]; then
   echo -e "  $INFO Sem MX record"
 else
-  echo "$MX_RECORDS" | while read -r priority mx_host; do
+  while read -r priority mx_host; do
+    [[ -z "${mx_host:-}" ]] && continue
     if echo "$mx_host" | grep -qiE 'amazonaws|amazonses|postmark|mailgun|sendgrid|google|protection\.outlook|smtp\.eu|resend'; then
       echo -e "  $PASS MX: $mx_host (provedor externo seguro)"
     else
       echo -e "  $WARN MX: $mx_host — verificar se aponta para IP do proprio servidor"
-      ((ISSUES++))
+      ISSUES=$((ISSUES + 1))
     fi
-  done
+  done <<< "$MX_RECORDS"
 fi
 
 # =============================================================================
@@ -145,7 +153,7 @@ else
     echo -e "  $PASS CF-Ray presente — resposta vem pela Cloudflare"
   else
     echo -e "  $WARN CF-Ray ausente — dominio pode nao estar passando pela Cloudflare"
-    ((ISSUES++))
+    ISSUES=$((ISSUES + 1))
   fi
 
   SERVER_HDR=$(echo "$HEADERS" | grep -i "^server:" | head -1 || true)
@@ -161,7 +169,7 @@ else
 
   if echo "$HEADERS" | grep -qi "x-powered-by:"; then
     echo -e "  $FAIL X-Powered-By presente — remover com app.disable('x-powered-by')"
-    ((ISSUES++))
+    ISSUES=$((ISSUES + 1))
   else
     echo -e "  $PASS Sem X-Powered-By"
   fi
@@ -218,7 +226,7 @@ else
   if echo "$SPF" | grep -qE 'ip4:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'; then
     DIRECT_IPS=$(echo "$SPF" | grep -oE 'ip4:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?' | head -5)
     echo -e "  $WARN IPs diretos no SPF: $DIRECT_IPS — verificar se sao IPs do servidor de app"
-    ((ISSUES++))
+    ISSUES=$((ISSUES + 1))
   else
     echo -e "  $PASS SPF nao contem IPs diretos"
   fi

@@ -30,6 +30,13 @@ self.addEventListener('install', (event) => {
 
 // Listener para comando de atualização imediata enviado pelo frontend
 self.addEventListener('message', (event) => {
+  if (event.source && event.source.url) {
+    try {
+      if (new URL(event.source.url).origin !== self.location.origin) return;
+    } catch {
+      return;
+    }
+  }
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
   }
@@ -50,16 +57,31 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function isCacheableResponse(response) {
+  if (!response || response.status !== 200) return false;
+  if (response.type !== 'basic' && response.type !== 'cors') return false;
+  if (response.headers.has('set-cookie')) return false;
+  const cc = (response.headers.get('cache-control') || '').toLowerCase();
+  if (cc.includes('private') || cc.includes('no-store')) return false;
+  return true;
+}
+
 // Interceptação inteligente de requisições
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
+  const lowerPath = url.pathname.toLowerCase();
 
-  // 1. NETWORK ONLY ESTRITO (Segurança & Privacidade): Rotas de API (/api/*), avatares autenticados (/avatars/*), métodos não-GET e origens terceiras não confiáveis
+  // 1. NETWORK ONLY ESTRITO (Segurança & Privacidade): Rotas de API (/api/*), avatares/uploads/backups, sw.js, Authorization, métodos não-GET
   if (
-    url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/avatars/') ||
-    request.method !== 'GET'
+    lowerPath === '/api' ||
+    lowerPath.startsWith('/api/') ||
+    lowerPath.startsWith('/avatars/') ||
+    lowerPath.startsWith('/uploads/') ||
+    lowerPath.startsWith('/backups/') ||
+    lowerPath === '/sw.js' ||
+    request.method !== 'GET' ||
+    request.headers.has('authorization')
   ) {
     return; // Passa direto para a rede sem tocar em cache
   }
@@ -84,7 +106,7 @@ self.addEventListener('fetch', (event) => {
       caches.open(CACHE_VERSION).then(async (cache) => {
         const cachedResponse = await cache.match(request);
         const fetchPromise = fetch(request).then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200) {
+          if (isCacheableResponse(networkResponse)) {
             cache.put(request, networkResponse.clone());
           }
           return networkResponse;
@@ -101,7 +123,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((networkResponse) => {
-          if (networkResponse && networkResponse.status === 200) {
+          if (isCacheableResponse(networkResponse)) {
             const copy = networkResponse.clone();
             caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
           }
@@ -121,7 +143,7 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(request).then((cached) => {
       const networked = fetch(request).then((response) => {
-        if (response && response.status === 200) {
+        if (isCacheableResponse(response)) {
           const copy = response.clone();
           caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
         }

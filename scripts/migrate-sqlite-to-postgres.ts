@@ -77,8 +77,9 @@ async function main() {
       const columns = (source.prepare(`PRAGMA table_info(${quote(table.name)})`).all() as { name: string }[]).map((c) => c.name);
       const rows = source.prepare(`SELECT * FROM ${quote(table.name)}`).all() as Record<string, unknown>[];
       await client.query(`TRUNCATE TABLE ${quote(table.name)} CASCADE`);
-      for (let offset = 0; offset < rows.length; offset += batchSize) {
-        const batch = rows.slice(offset, offset + batchSize);
+      const tableBatchSize = Math.max(1, Math.min(batchSize, Math.floor(60000 / Math.max(1, columns.length))));
+      for (let offset = 0; offset < rows.length; offset += tableBatchSize) {
+        const batch = rows.slice(offset, offset + tableBatchSize);
         const values: unknown[] = [];
         const tuples = batch.map((row) => `(${columns.map((column) => { const value = booleanColumns.has(`${table.name}.${column}`) ? (row[column] == null ? null : Boolean(row[column])) : row[column]; values.push(value); return `$${values.length}`; }).join(',')})`);
         if (tuples.length) await client.query(`INSERT INTO ${quote(table.name)} (${columns.map(quote).join(',')}) VALUES ${tuples.join(',')}`, values);
