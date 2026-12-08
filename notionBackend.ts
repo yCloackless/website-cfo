@@ -107,8 +107,8 @@ export function saveLocalRevisoes(items: BackendNotionRevisionItem[]): void {
     lastFetchTime = Date.now();
     const cacheFile = getNotionCacheFile();
     const dir = path.dirname(cacheFile);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify(items, null, 2), "utf-8");
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(cacheFile, JSON.stringify(items, null, 2), { encoding: "utf-8", mode: 0o600 });
   } catch (e) {
     console.error("[Notion] Falha ao salvar no cache local:", e);
   }
@@ -345,6 +345,7 @@ export async function updateCheckinInNotion(
     const patchRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
       method: "PATCH",
       headers: notionHeaders(apiKey),
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         properties: {
           [notionProp]: {
@@ -420,6 +421,7 @@ export async function createStudyInNotion(newStudy: {
     const createRes = await fetch("https://api.notion.com/v1/pages", {
       method: "POST",
       headers: notionHeaders(apiKey),
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         parent: { database_id: databaseId },
         properties,
@@ -474,6 +476,7 @@ export async function renameStudyInNotion(
       const pageRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
         method: "GET",
         headers: notionHeaders(apiKey),
+        signal: AbortSignal.timeout(10_000),
       });
       if (pageRes.ok) {
         const pageJson = await pageRes.json();
@@ -491,6 +494,7 @@ export async function renameStudyInNotion(
     const patchRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
       method: "PATCH",
       headers: notionHeaders(apiKey),
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         properties: {
           [titlePropName]: {
@@ -570,6 +574,7 @@ export async function deleteStudyInNotion(
     const patchRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
       method: "PATCH",
       headers: notionHeaders(apiKey),
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({ archived: true }),
     });
 

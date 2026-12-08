@@ -15,12 +15,24 @@ export function getAnkiSessionToken(): string | null {
 }
 
 /**
- * Normaliza e anexa o token de autenticação a uma URL de mídia do Anki.
+ * Normaliza uma URL de mídia do Anki bloqueando esquemas perigosos (XSS).
+ * Imagens em `/api/anki/media/...` usam o cookie HttpOnly da sessão same-origin,
+ * sem vazar bearer tokens na query string.
  */
 export function resolveAnkiMediaUrl(src: string): string {
   if (!src) return '';
   const trimmed = src.trim();
-  let normalized = trimmed;
+  const lower = trimmed.toLowerCase().replace(/[\u0000-\u001f\s]+/g, '');
+
+  // Bloqueia esquemas ativos ou perigosos
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('data:text/') ||
+    lower.startsWith('data:image/svg')
+  ) {
+    return '';
+  }
 
   // Se o caminho não tiver protocolo ou barra inicial, assume que é o filename do Anki
   if (
@@ -30,19 +42,10 @@ export function resolveAnkiMediaUrl(src: string): string {
     !trimmed.startsWith('blob:') &&
     !trimmed.startsWith('/')
   ) {
-    normalized = `/api/anki/media/${encodeURIComponent(trimmed)}`;
+    return `/api/anki/media/${encodeURIComponent(trimmed)}`;
   }
 
-  // Se for uma requisição para a API de mídia do Anki, anexa o token para permitir GET nativo
-  if (normalized.startsWith('/api/anki/media/')) {
-    const token = getAnkiSessionToken();
-    if (token && !normalized.includes('token=')) {
-      const separator = normalized.includes('?') ? '&' : '?';
-      return `${normalized}${separator}token=${encodeURIComponent(token)}`;
-    }
-  }
-
-  return normalized;
+  return trimmed;
 }
 
 /**

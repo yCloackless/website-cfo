@@ -944,15 +944,25 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
 
       // Persist all referenced media before creating cards so an upload failure
       // cannot leave imported notes pointing at missing images.
+      // Validate actual magic bytes for images and disallow active SVG/HTML payloads.
       let mediaSavedCount = 0;
       for (const mf of parsed.mediaFiles) {
         const ext = path.extname(mf.filename).toLowerCase();
-        let mime = 'application/octet-stream';
-        if (ext === '.png') mime = 'image/png';
-        else if (ext === '.jpg' || ext === '.jpeg') mime = 'image/jpeg';
-        else if (ext === '.webp') mime = 'image/webp';
-        else if (ext === '.gif') mime = 'image/gif';
-        else if (ext === '.svg') mime = 'image/svg+xml';
+        if (ext === '.svg' || ext === '.html' || ext === '.htm') continue;
+        let mime: string | null = null;
+        if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+          const check = validateImageBuffer(mf.buffer, 5 * 1024 * 1024);
+          if (!check.valid || !check.detectedMime) continue;
+          mime = check.detectedMime;
+        } else if (ext === '.gif') {
+          const isGif = mf.buffer.length >= 6 &&
+            (mf.buffer.subarray(0, 6).toString('ascii') === 'GIF87a' || mf.buffer.subarray(0, 6).toString('ascii') === 'GIF89a');
+          if (!isGif) continue;
+          mime = 'image/gif';
+        } else if (ext === '.mp3' || ext === '.ogg' || ext === '.wav' || ext === '.m4a') {
+          mime = ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : ext === '.wav' ? 'audio/wav' : 'audio/mp4';
+        }
+        if (!mime) continue;
         await repo.saveMedia(user.userId, mf.filename, mf.buffer, mime);
         mediaSavedCount++;
       }

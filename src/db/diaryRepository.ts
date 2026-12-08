@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { decryptField, encryptField } from '../utils/storedJsonCrypto';
 
 export type DiaryFontStyle = 'caveat' | 'kalam' | 'cormorant';
 export type DiaryInkColor = 'ink-blue' | 'ink-black' | 'ink-sepia';
@@ -272,13 +273,30 @@ export function validateUpsertDiaryPayload(
   return { title, content, checklist, fontStyle, inkColor };
 }
 
+function diaryContext(userId: string, field: 'title' | 'content' | 'checklist'): string {
+  return `study_diary:${userId}:${field}`;
+}
+
+function decryptDiaryText(raw: unknown, userId: string, field: 'title' | 'content' | 'checklist'): string {
+  if (typeof raw !== 'string' || !raw) return '';
+  try {
+    return decryptField(raw, diaryContext(userId, field));
+  } catch {
+    return '';
+  }
+}
+
 function mapRowToEntry(row: any, fallbackPrefs: DiaryPreferences): DiaryEntry {
+  const userId = String(row.user_id || '');
+  const title = decryptDiaryText(row.title, userId, 'title');
+  const content = decryptDiaryText(row.content, userId, 'content');
+  const checklistJson = decryptDiaryText(row.checklist_json, userId, 'checklist');
   return {
     id: String(row.id),
     entryDate: String(row.entry_date),
-    title: typeof row.title === 'string' ? row.title : '',
-    content: typeof row.content === 'string' ? row.content : '',
-    checklist: parseStoredChecklist(row.checklist_json),
+    title,
+    content,
+    checklist: parseStoredChecklist(checklistJson),
     fontStyle: normalizeFontStyle(row.font_style, fallbackPrefs.fontStyle),
     inkColor: normalizeInkColor(row.ink_color, fallbackPrefs.inkColor),
     createdAt: row.created_at ? String(row.created_at) : null,
@@ -372,9 +390,9 @@ export class DiaryRepository {
 
     const days: DiaryMonthDaySummary[] = [];
     for (const row of rows) {
-      const title = typeof row.title === 'string' ? row.title : '';
-      const content = typeof row.content === 'string' ? row.content : '';
-      const checklist = parseStoredChecklist(row.checklist_json);
+      const title = decryptDiaryText(row.title, userId, 'title');
+      const content = decryptDiaryText(row.content, userId, 'content');
+      const checklist = parseStoredChecklist(decryptDiaryText(row.checklist_json, userId, 'checklist'));
       const hasText = title.trim().length > 0 || content.trim().length > 0;
       const checklistTotal = checklist.length;
       const checklistCompleted = checklist.filter((item) => item.completed).length;
@@ -402,6 +420,9 @@ export class DiaryRepository {
     const now = nextIsoTimestamp();
     const id = crypto.randomUUID();
     const checklistJson = JSON.stringify(input.checklist);
+    const storedTitle = encryptField(input.title, diaryContext(userId, 'title'));
+    const storedContent = encryptField(input.content, diaryContext(userId, 'content'));
+    const storedChecklist = encryptField(checklistJson, diaryContext(userId, 'checklist'));
 
     this.db
       .prepare(
@@ -420,9 +441,9 @@ export class DiaryRepository {
         id,
         userId,
         date,
-        input.title,
-        input.content,
-        checklistJson,
+        storedTitle,
+        storedContent,
+        storedChecklist,
         input.fontStyle,
         input.inkColor,
         now,
@@ -445,6 +466,20 @@ export class DiaryRepository {
       fontStyle: input.fontStyle,
       inkColor: input.inkColor,
     });
+  }
+
+  public listAllForUser(userId: string, limit: number = 1000): DiaryEntry[] {
+    const preferences = this.getLatestPreferences(userId);
+    const rows = this.db
+      .prepare(
+        `SELECT id, user_id, entry_date, title, content, checklist_json, font_style, ink_color, created_at, updated_at
+         FROM study_diary_entries
+         WHERE user_id = ?
+         ORDER BY entry_date DESC
+         LIMIT ?`
+      )
+      .all(userId, Math.min(2000, Math.max(1, limit))) as any[];
+    return rows.map((row) => mapRowToEntry(row, preferences));
   }
 
   public deleteEntry(userId: string, date: string): boolean {

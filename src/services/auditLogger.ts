@@ -42,13 +42,16 @@ export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
       details: entry.details ? { ...entry.details } : undefined,
     };
 
-    // Sanitiza qualquer menção acidental a senhas ou segredos
+    // Sanitiza recursivamente qualquer menção acidental a senhas, tokens ou segredos
     if (fullEntry.details) {
-      const sensitiveKeys = [
+      const sensitiveKeys = new Set([
         'password',
         'currentpassword',
         'newpassword',
+        'passwordhash',
         'token',
+        'accesstoken',
+        'refreshtoken',
         'secret',
         'totp',
         'code',
@@ -57,12 +60,23 @@ export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
         'totpsecret',
         'recoverycode',
         'backupcode',
-      ];
-      for (const key of Object.keys(fullEntry.details)) {
-        if (sensitiveKeys.includes(key.toLowerCase())) {
-          delete fullEntry.details[key];
+        'apikey',
+        'privatekey',
+      ]);
+      const redactRecursive = (value: unknown, depth = 0): unknown => {
+        if (depth > 5) return '[TRUNCATED]';
+        if (Array.isArray(value)) return value.map((item) => redactRecursive(item, depth + 1));
+        if (value && typeof value === 'object') {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (sensitiveKeys.has(k.toLowerCase().replace(/[^a-z0-9]/g, ''))) continue;
+            out[k] = redactRecursive(v, depth + 1);
+          }
+          return out;
         }
-      }
+        return value;
+      };
+      fullEntry.details = redactRecursive(fullEntry.details) as Record<string, any>;
     }
 
     const line = JSON.stringify(fullEntry) + '\n';

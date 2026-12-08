@@ -3,6 +3,33 @@
  * Mantém o cronômetro ativo em segundo plano e orquestra a sincronização com a plataforma.
  */
 
+const ALLOWED_SERVER_ORIGINS = new Set([
+  'https://cfo-oficial-agorasim.onrender.com',
+]);
+
+function normalizeAllowedServerUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (ALLOWED_SERVER_ORIGINS.has(parsed.origin)) return parsed.origin;
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+const ALLOWED_TAB_URL_PATTERNS = [
+  'https://cfo-oficial-agorasim.onrender.com/*',
+  'http://localhost/*',
+  'https://localhost/*',
+  'http://127.0.0.1/*',
+  'https://127.0.0.1/*',
+];
+
 // Chaves no chrome.storage.local
 const STORAGE_KEYS = {
   TIMER: 'cfo_ext_timer',
@@ -212,7 +239,7 @@ function broadcastToWeb(timerState) {
 
   if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
     try {
-      chrome.tabs.query({}, (tabs) => {
+      chrome.tabs.query({ url: ALLOWED_TAB_URL_PATTERNS }, (tabs) => {
         if (chrome.runtime.lastError || !tabs) return;
         for (const tab of tabs) {
           if (!tab.id) continue;
@@ -363,9 +390,11 @@ function applyWebTimerUpdate(web) {
 function applyAuthSessionUpdate(payload) {
   const { token, serverUrl } = payload || {};
   if (token && typeof token === 'string' && token !== 'cookie') {
+    const validatedUrl = normalizeAllowedServerUrl(serverUrl);
     chrome.storage.local.get([STORAGE_KEYS.SETTINGS], (res) => {
       const prevSettings = res[STORAGE_KEYS.SETTINGS] || {};
-      const targetServerUrl = serverUrl || prevSettings.serverUrl || 'https://cfo-oficial-agorasim.onrender.com';
+      const fallbackUrl = normalizeAllowedServerUrl(prevSettings.serverUrl) || 'https://cfo-oficial-agorasim.onrender.com';
+      const targetServerUrl = validatedUrl || fallbackUrl;
       if (prevSettings.token === token && prevSettings.serverUrl === targetServerUrl) {
         return; // Token e servidor já atualizados e sincronizados
       }

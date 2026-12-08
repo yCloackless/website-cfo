@@ -421,10 +421,14 @@ export class AnkiApkgService {
       if (colBuffer.length > MAX_COL_DB_BYTES) {
         throw new Error('INVALID_APKG: collection.anki2 exceeds maximum allowed uncompressed size');
       }
-      fs.writeFileSync(tempDbPath, colBuffer);
+      const sqliteMagic = Buffer.from('SQLite format 3\0', 'ascii');
+      if (colBuffer.length < sqliteMagic.length || !colBuffer.subarray(0, sqliteMagic.length).equals(sqliteMagic)) {
+        throw new Error('INVALID_APKG: collection.anki2 is not a valid SQLite database');
+      }
+      fs.writeFileSync(tempDbPath, colBuffer, { mode: 0o600 });
 
       const DatabaseSyncClass = getSqliteDatabaseSync();
-      const db = new DatabaseSyncClass(tempDbPath);
+      const db = new DatabaseSyncClass(tempDbPath, { readOnly: true });
 
       // Extract col metadata
       const colRow = db.prepare('SELECT models, decks FROM col LIMIT 1').get() as any;
@@ -516,13 +520,23 @@ export class AnkiApkgService {
 
       if (mediaEntry) {
         try {
-          const mediaMapStr = await mediaEntry.async('string');
-          const mediaMap: Record<string, string> = JSON.parse(mediaMapStr);
+          const MAX_MEDIA_MANIFEST_BYTES = 2 * 1024 * 1024;
+          const declaredManifestSize = Number((mediaEntry as any)._data?.uncompressedSize || 0);
+          if (declaredManifestSize > MAX_MEDIA_MANIFEST_BYTES) {
+            throw new Error('INVALID_APKG: media manifest exceeds maximum allowed size');
+          }
+          const mediaMapBuf = await mediaEntry.async('nodebuffer');
+          if (mediaMapBuf.length > MAX_MEDIA_MANIFEST_BYTES) {
+            throw new Error('INVALID_APKG: media manifest exceeds maximum allowed size');
+          }
+          const mediaMap: Record<string, string> = JSON.parse(mediaMapBuf.toString('utf8'));
 
           for (const [idxStr, originalFilename] of Object.entries(mediaMap)) {
             if (mediaFiles.length >= MAX_MEDIA_FILES) break;
             if (typeof originalFilename !== 'string') continue;
-            const ext = path.extname(originalFilename).toLowerCase();
+            const safeFilename = path.basename(originalFilename).replace(/[^a-zA-Z0-9._-]/g, '_');
+            if (!safeFilename || safeFilename.includes('..')) continue;
+            const ext = path.extname(safeFilename).toLowerCase();
             if (!ALLOWED_MEDIA_EXTS.has(ext)) continue;
 
             const assetFile = zip.file(idxStr);
@@ -531,7 +545,7 @@ export class AnkiApkgService {
               if (declaredSize > MAX_MEDIA_FILE_BYTES) continue;
               const buffer = await assetFile.async('nodebuffer');
               if (buffer.length <= MAX_MEDIA_FILE_BYTES) {
-                mediaFiles.push({ filename: originalFilename, buffer });
+                mediaFiles.push({ filename: safeFilename, buffer });
               }
             }
           }

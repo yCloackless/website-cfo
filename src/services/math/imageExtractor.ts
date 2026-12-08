@@ -108,11 +108,19 @@ export async function extractMathFromImage(
   mimeType: AllowedMathImageMime,
   hint?: string
 ): Promise<MathExtractionResult> {
+  const externalAiEnabled = process.env.ENABLE_EXTERNAL_AI === 'true' || process.env.NODE_ENV !== 'production';
+  if (!externalAiEnabled) {
+    return {
+      ok: false,
+      error: 'O envio de imagens para IA externa está desabilitado pela política de privacidade (ENABLE_EXTERNAL_AI).',
+    };
+  }
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
   const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
   const base64 = buffer.toString('base64');
-  const userText = hint?.trim()
-    ? `${VISION_SYSTEM_PROMPT}\nContexto do usuário: ${hint.trim()}`
+  const safeHint = typeof hint === 'string' ? hint.trim().slice(0, 300) : '';
+  const userText = safeHint
+    ? `${VISION_SYSTEM_PROMPT}\nContexto do usuário: ${safeHint}`
     : VISION_SYSTEM_PROMPT;
 
   if (geminiKey && !geminiKey.includes('COLE_A_CHAVE')) {

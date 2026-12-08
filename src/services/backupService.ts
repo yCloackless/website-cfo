@@ -31,43 +31,79 @@ const BACKUP_DIR = path.join(process.cwd(), 'data', 'backups');
 const BACKUP_INDEX_FILE = path.join(BACKUP_DIR, 'backup-index.json');
 const DATA_DIR = path.join(process.cwd(), 'data');
 const BACKUP_MAGIC = Buffer.from('CFOB1'); // legado — mantido para leitura de backups antigos
-const BACKUP_MAGIC_V2 = Buffer.from('CFOB2'); // novo — AES-256-GCM com scrypt KDF
+const BACKUP_MAGIC_V2 = Buffer.from('CFOB2'); // legado — AES-256-GCM com scrypt salt fixo
+const BACKUP_MAGIC_V3 = Buffer.from('CFOB3'); // atual — AES-256-GCM + scrypt(N=32768) + HKDF-SHA512 per-backup salt + AAD
+const backupMasterKeyCacheV3 = new Map<string, Buffer>();
+
+function getBackupSecret(): string {
+  const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.DATA_ENCRYPTION_KEY || process.env.SESSION_SECRET;
+  if (!secret) throw new Error('BACKUP_ENCRYPTION_KEY_REQUIRED');
+  return secret;
+}
 
 // KDF legada: sha256 direto — usada APENAS para descriptografar backups CFOB1 antigos
 function legacyBackupEncryptionKey(): Buffer {
-  const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.DATA_ENCRYPTION_KEY || process.env.SESSION_SECRET;
-  if (!secret) throw new Error('BACKUP_ENCRYPTION_KEY_REQUIRED');
-  return crypto.createHash('sha256').update(secret).digest();
+  return crypto.createHash('sha256').update(getBackupSecret()).digest();
 }
 
-// KDF atual: scrypt com salt de contexto fixo — resistente a ataques de dicionário
-function backupEncryptionKey(): Buffer {
-  const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.DATA_ENCRYPTION_KEY || process.env.SESSION_SECRET;
-  if (!secret) throw new Error('BACKUP_ENCRYPTION_KEY_REQUIRED');
-  return crypto.scryptSync(secret, 'cfo-backup-enc-v1', 32, { N: 16384, r: 8, p: 1 });
+// KDF v2: scrypt com salt de contexto fixo — usada para descriptografar CFOB2
+function backupEncryptionKeyV2(): Buffer {
+  return crypto.scryptSync(getBackupSecret(), 'cfo-backup-enc-v1', 32, { N: 16384, r: 8, p: 1 });
+}
+
+// KDF v3: scrypt (N=32768) para chave mestra + HKDF-SHA512 com salt aleatório de 32 bytes por backup
+function backupEncryptionKeyV3(salt: Buffer): Buffer {
+  const secret = getBackupSecret();
+  let master = backupMasterKeyCacheV3.get(secret);
+  if (!master) {
+    master = crypto.scryptSync(secret, 'cfo-backup-master-v3', 32, {
+      N: 32768,
+      r: 8,
+      p: 1,
+      maxmem: 64 * 1024 * 1024,
+    });
+    if (backupMasterKeyCacheV3.size >= 4) backupMasterKeyCacheV3.clear();
+    backupMasterKeyCacheV3.set(secret, master);
+  }
+  return Buffer.from(crypto.hkdfSync('sha512', master, salt, 'cfo-backup-v3', 32));
 }
 
 function encryptBackup(data: Buffer): Buffer {
+  const salt = crypto.randomBytes(32);
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', backupEncryptionKey(), iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', backupEncryptionKeyV3(salt), iv);
+  cipher.setAAD(BACKUP_MAGIC_V3);
   const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
-  // Grava CFOB2: magic(5) + iv(12) + authTag(16) + ciphertext
-  return Buffer.concat([BACKUP_MAGIC_V2, iv, cipher.getAuthTag(), encrypted]);
+  // Grava CFOB3: magic(5) + salt(32) + iv(12) + authTag(16) + ciphertext
+  return Buffer.concat([BACKUP_MAGIC_V3, salt, iv, cipher.getAuthTag(), encrypted]);
 }
 
 function decryptBackup(data: Buffer): Buffer {
-  // Detecta a versão pelo magic header
-  if (data.subarray(0, BACKUP_MAGIC_V2.length).equals(BACKUP_MAGIC_V2)) {
-    // Formato atual (CFOB2) — usa scrypt
+  // Formato atual (CFOB3) — AES-256-GCM + per-backup salt + HKDF-SHA512 + AAD
+  if (data.length >= BACKUP_MAGIC_V3.length + 32 + 12 + 16 && data.subarray(0, BACKUP_MAGIC_V3.length).equals(BACKUP_MAGIC_V3)) {
+    const saltStart = BACKUP_MAGIC_V3.length;
+    const ivStart = saltStart + 32;
+    const tagStart = ivStart + 12;
+    const contentStart = tagStart + 16;
+    const salt = data.subarray(saltStart, ivStart);
+    const iv = data.subarray(ivStart, tagStart);
+    const tag = data.subarray(tagStart, contentStart);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKeyV3(salt), iv);
+    decipher.setAAD(BACKUP_MAGIC_V3);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data.subarray(contentStart)), decipher.final()]);
+  }
+  // Formato legado (CFOB2) — scrypt salt fixo
+  if (data.length >= BACKUP_MAGIC_V2.length + 12 + 16 && data.subarray(0, BACKUP_MAGIC_V2.length).equals(BACKUP_MAGIC_V2)) {
     const ivStart = BACKUP_MAGIC_V2.length;
     const tagStart = ivStart + 12;
     const contentStart = tagStart + 16;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKey(), data.subarray(ivStart, tagStart));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKeyV2(), data.subarray(ivStart, tagStart));
     decipher.setAuthTag(data.subarray(tagStart, contentStart));
     return Buffer.concat([decipher.update(data.subarray(contentStart)), decipher.final()]);
   }
-  if (data.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)) {
-    // Formato legado (CFOB1) — usa sha256 para compatibilidade retroativa
+  // Formato legado (CFOB1) — sha256 para compatibilidade retroativa
+  if (data.length >= BACKUP_MAGIC.length + 12 + 16 && data.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)) {
     const ivStart = BACKUP_MAGIC.length;
     const tagStart = ivStart + 12;
     const contentStart = tagStart + 16;
@@ -75,7 +111,7 @@ function decryptBackup(data: Buffer): Buffer {
     decipher.setAuthTag(data.subarray(tagStart, contentStart));
     return Buffer.concat([decipher.update(data.subarray(contentStart)), decipher.final()]);
   }
-  throw new Error('INVALID_BACKUP_FORMAT: magic header não reconhecido (esperado CFOB1 ou CFOB2)');
+  throw new Error('INVALID_BACKUP_FORMAT: magic header não reconhecido ou arquivo truncado (esperado CFOB1, CFOB2 ou CFOB3)');
 }
 
 function backupPath(filename: string): string {
@@ -150,12 +186,15 @@ export function migrateLegacyBackups(): number {
   for (const filename of fs.readdirSync(BACKUP_DIR).filter((name) => /^backup_[\w.-]+\.json\.gz$/.test(name))) {
     const filePath = backupPath(filename);
     const current = fs.readFileSync(filePath);
-    // Pular backups já no formato atual (CFOB2)
-    if (current.subarray(0, BACKUP_MAGIC_V2.length).equals(BACKUP_MAGIC_V2)) continue;
-    // CFOB1 (sha256 KDF legada): descriptografar e re-criptografar com scrypt (CFOB2)
+    // Pular backups já no formato atual (CFOB3)
+    if (current.subarray(0, BACKUP_MAGIC_V3.length).equals(BACKUP_MAGIC_V3)) continue;
+    // CFOB1/CFOB2 (legados): descriptografar e re-criptografar com CFOB3 (scrypt + HKDF-SHA512 + AAD)
     // Backups sem magic (totalmente não criptografados): apenas criptografar
-    const rawCompressed = current.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)
-      ? decryptBackup(current)   // descriptografa CFOB1 com sha256 legado
+    const isLegacyEncrypted =
+      current.subarray(0, BACKUP_MAGIC_V2.length).equals(BACKUP_MAGIC_V2) ||
+      current.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC);
+    const rawCompressed = isLegacyEncrypted
+      ? decryptBackup(current)
       : (zlib.gunzipSync(current), current); // valida e usa diretamente se plaintext
     const encrypted = encryptBackup(rawCompressed);
     const staged = `${filePath}.tmp`;
@@ -272,8 +311,16 @@ export function verifyBackupIntegrity(filename: string): { valid: boolean; calcu
   const entry = index.find((b) => b.filename === filename);
   const expectedSha256 = entry?.sha256;
 
+  const expectedBuf = expectedSha256 ? Buffer.from(expectedSha256, 'utf8') : null;
+  const calculatedBuf = Buffer.from(calculatedSha256, 'utf8');
+  const hashMatches = Boolean(
+    expectedBuf &&
+    expectedBuf.length === calculatedBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, calculatedBuf)
+  );
+
   return {
-    valid: Boolean(expectedSha256 && calculatedSha256 === expectedSha256),
+    valid: hashMatches,
     calculatedSha256,
     expectedSha256,
   };

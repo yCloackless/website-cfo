@@ -55,12 +55,21 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // 1. NETWORK ONLY ESTRITO (Segurança & Reatividade): Todas as rotas de API (/api/*) e métodos não-GET
+  // 1. NETWORK ONLY ESTRITO (Segurança & Privacidade): Rotas de API (/api/*), avatares autenticados (/avatars/*), métodos não-GET e origens terceiras não confiáveis
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/avatars/') ||
     request.method !== 'GET'
   ) {
     return; // Passa direto para a rede sem tocar em cache
+  }
+
+  const isAllowedOrigin =
+    url.origin === self.location.origin ||
+    url.origin === 'https://fonts.googleapis.com' ||
+    url.origin === 'https://fonts.gstatic.com';
+  if (!isAllowedOrigin) {
+    return;
   }
 
   // 2. CACHE FIRST / STALE-WHILE-REVALIDATE: Fontes Google, Imagens e Assets com Hash

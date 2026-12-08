@@ -52,6 +52,9 @@ files.push('study_balance_real');
 files.push('million_game');
 files.push('diary_backend');
 files.push('diary_utils');
+files.push('math_engine');
+files.push('math_api');
+files.push('security_crypto_lgpd_audit');
 files.splice(files.indexOf('exam_bank'), 0, 'board_intelligence');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(PATH|SYSTEMROOT|WINDIR|TEMP|TMP|HOME|USERPROFILE|COMSPEC|PATHEXT)$/i.test(key)));

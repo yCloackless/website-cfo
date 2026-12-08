@@ -162,7 +162,12 @@ async function requestObject(
 
   let response: Response;
   try {
-    response = await fetch(url, { method, headers, body: body as BodyInit | undefined });
+    response = await fetch(url, {
+      method,
+      headers,
+      body: body as BodyInit | undefined,
+      signal: AbortSignal.timeout(30_000),
+    });
   } catch (err: any) {
     console.error(`[R2 Storage] Erro de rede na requisição ${method} "${cleanKey}": ${err?.message || err}`);
     throw new Error(`Falha de conexão com Cloudflare R2: ${err?.message || 'erro de rede'}`);

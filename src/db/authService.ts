@@ -237,7 +237,7 @@ export class AuthService {
    * Universal Login: accepts e-mail, username or handle prefix with password.
    */
   public async verifyCredentials(identifier: string, password: string): Promise<DbUser | null> {
-    if (typeof identifier !== 'string' || typeof password !== 'string') return null;
+    if (typeof identifier !== 'string' || typeof password !== 'string' || password.length > 128) return null;
     const user = this.findUserByIdentifier(identifier);
     if (!user) {
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
@@ -258,7 +258,7 @@ export class AuthService {
     meta?: { ip?: string; userAgent?: string; rememberMe?: boolean }
   ): Promise<LoginResult> {
     const cleanId = (identifier || '').toLowerCase().trim();
-    if (!cleanId || !password) {
+    if (!cleanId || typeof password !== 'string' || !password || password.length > 128) {
       return { success: false, message: 'Usuário e senha são obrigatórios.' };
     }
 
@@ -276,10 +276,6 @@ export class AuthService {
         details: { reason: 'User not found' },
       });
       return { success: false, message: 'Credenciais de acesso inválidas.' };
-    }
-
-    if (user.status !== 'active') {
-      return { success: false, message: 'Conta desativada ou com acesso suspenso.' };
     }
 
     const cleanPassword = password.trim();
@@ -301,6 +297,10 @@ export class AuthService {
         details: { reason: 'Password mismatch' },
       });
       return { success: false, message: 'Credenciais de acesso inválidas.' };
+    }
+
+    if (user.status !== 'active') {
+      return { success: false, message: 'Conta desativada ou com acesso suspenso.' };
     }
 
     // =========================================================================
@@ -694,8 +694,8 @@ export class AuthService {
       return { success: false, message: 'E-mail, código e nova senha são obrigatórios.' };
     }
 
-    if (newPassword.length < 8) {
-      return { success: false, message: 'A nova senha deve ter no mínimo 8 caracteres.' };
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+      return { success: false, message: 'A nova senha deve ter entre 8 e 128 caracteres.' };
     }
 
     const user = this.findUserByIdentifier(cleanEmail);
@@ -744,13 +744,17 @@ export class AuthService {
     const user = this.userRepo.findById(userId);
     if (!user) return { success: false, message: 'Usuário não encontrado.' };
 
+    if (typeof currentPass !== 'string' || typeof newPass !== 'string') {
+      return { success: false, message: 'Informe a senha atual e a nova senha.' };
+    }
+
     const isMatch = await bcrypt.compare(currentPass, user.passwordHash);
     if (!isMatch) {
       return { success: false, message: 'A senha atual está incorreta.' };
     }
 
-    if (newPass.length < 8) {
-      return { success: false, message: 'A nova senha deve ter pelo menos 8 caracteres.' };
+    if (newPass.length < 8 || newPass.length > 128) {
+      return { success: false, message: 'A nova senha deve ter entre 8 e 128 caracteres.' };
     }
 
     const newHash = await bcrypt.hash(newPass, 12);

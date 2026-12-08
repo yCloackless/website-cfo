@@ -7,11 +7,108 @@ const math = create(all, {
   precision: 14,
 });
 
+// Separate parse-only instance so disabling parse/compile/evaluate on the
+// evaluation runtime cannot interfere with internal AST parsing.
+const parserMath = create(all, {
+  number: 'number',
+  precision: 14,
+});
+const limitedEvaluate = math.evaluate;
+
+const DISABLED_MATH_FUNCTIONS = [
+  'import',
+  'createUnit',
+  'evaluate',
+  'parse',
+  'simplify',
+  'derivative',
+  'resolve',
+  'compile',
+  'chain',
+  'help',
+  'reviver',
+  'zeros',
+  'ones',
+  'identity',
+  'range',
+  'kron',
+  'map',
+  'forEach',
+  'filter',
+  'apply',
+] as const;
+
+const disabledOverrides: Record<string, () => never> = {};
+for (const fnName of DISABLED_MATH_FUNCTIONS) {
+  disabledOverrides[fnName] = () => {
+    throw new Error(`Function ${fnName} is disabled`);
+  };
+}
+// Keep mathjs's internal parse/compile available only to limitedEvaluate by
+// disabling them after capturing; math.evaluate invokes compile internally, so
+// we block user calls to parse/compile/evaluate via strict AST inspection below.
+const runtimeDisabledOverrides: Record<string, () => never> = {};
+for (const fnName of DISABLED_MATH_FUNCTIONS) {
+  if (fnName === 'parse' || fnName === 'compile' || fnName === 'evaluate') continue;
+  runtimeDisabledOverrides[fnName] = disabledOverrides[fnName];
+}
+math.import(runtimeDisabledOverrides, { override: true });
+
+const DISALLOWED_AST_TYPES = new Set([
+  'AssignmentNode',
+  'FunctionAssignmentNode',
+  'ObjectNode',
+  'AccessorNode',
+  'BlockNode',
+]);
+const DISALLOWED_CALLS = new Set<string>(DISABLED_MATH_FUNCTIONS);
+
+function assertSafeMathAst(expr: string, allowAssignment = false): void {
+  const ast = parserMath.parse(expr);
+  let nodeCount = 0;
+  let arrayItems = 0;
+  ast.traverse((node: MathNode) => {
+    nodeCount += 1;
+    if (nodeCount > 250) {
+      throw new Error('MATH_AST_TOO_COMPLEX');
+    }
+    if (DISALLOWED_AST_TYPES.has(node.type)) {
+      if (!(allowAssignment && node.type === 'AssignmentNode')) {
+        throw new Error('MATH_UNSAFE_AST_NODE');
+      }
+    }
+    if (node.type === 'ArrayNode') {
+      const items = (node as any).items;
+      arrayItems += Array.isArray(items) ? items.length : 0;
+      if (arrayItems > 64) {
+        throw new Error('MATH_MATRIX_TOO_LARGE');
+      }
+    }
+    if (node.type === 'FunctionNode') {
+      const fnName = String((node as any).fn?.name || '');
+      if (DISALLOWED_CALLS.has(fnName)) {
+        throw new Error('MATH_DISABLED_FUNCTION');
+      }
+    }
+    if (node.type === 'OperatorNode' && (node as any).fn === 'factorial') {
+      const arg = (node as any).args?.[0];
+      if (arg?.type === 'ConstantNode' && Number(arg.value) > 170) {
+        throw new Error('MATH_FACTORIAL_OVERFLOW');
+      }
+    }
+  });
+}
+
+function safeEvaluate(expr: string): any {
+  assertSafeMathAst(expr);
+  return limitedEvaluate(expr, {});
+}
+
 const SOURCE_LABEL = 'Motor Local (mathjs / nerdamer)';
 const MAX_INPUT_LENGTH = 500;
 
 const FORBIDDEN_TOKENS =
-  /\b(?:process|require|import|export|eval|Function|window|global|globalThis|__proto__|constructor|prototype|child_process|fs)\b/i;
+  /\b(?:process|require|import|export|eval|evaluate|Function|window|global|globalThis|__proto__|constructor|prototype|child_process|fs|createUnit|zeros|ones|identity|range|kron|reviver|compile|parse|chain|help)\b/i;
 
 const KNOWN_COMMANDS = new Set([
   '/resolver',
@@ -108,6 +205,36 @@ export function validateMathInput(raw: string): ValidatedMathInput {
     };
   }
 
+  // Block unsafe JS/mathjs syntax constructs (quotes, object literals, huge factorials)
+  if (/["'`{}]/.test(body)) {
+    return {
+      valid: false,
+      normalized: '',
+      command,
+      error: 'Expressão contém caracteres ou estruturas não permitidas.',
+    };
+  }
+  const factorialMatches = body.matchAll(/(\d+)\s*!/g);
+  for (const m of factorialMatches) {
+    if (Number(m[1]) > 170) {
+      return {
+        valid: false,
+        normalized: '',
+        command,
+        error: 'Fatorial excede o limite computacional permitido (máximo 170!).',
+      };
+    }
+  }
+  // Reject bare assignment like `a = 5` unless it is an equation (has operators/command)
+  if (!command && /^[a-zA-Z]\w*\s*=\s*-?\d+(?:\.\d+)?$/.test(body)) {
+    return {
+      valid: false,
+      normalized: '',
+      command,
+      error: 'Atribuições simples não são permitidas. Informe uma equação completa.',
+    };
+  }
+
   return { valid: true, normalized: body, command };
 }
 
@@ -120,7 +247,7 @@ function nerdamerToTex(entity: unknown, fallback = ''): string {
 
 function safeToTex(expr: string): string {
   try {
-    const parsed: MathNode = math.parse(expr);
+    const parsed: MathNode = parserMath.parse(expr);
     return parsed.toTex({ parenthesis: 'auto' });
   } catch {
     try {
@@ -271,7 +398,7 @@ function solveEquation(body: string, originalInput: string, command?: string): M
       const coeffList = coeffsText
         .replace(/^\[|\]$/g, '')
         .split(',')
-        .map((c) => Number(math.evaluate(c.trim())));
+        .map((c) => Number(safeEvaluate(c.trim())));
       if (coeffList.length === 3 && coeffList.every((n) => Number.isFinite(n)) && coeffList[2] !== 0) {
         const [c, b, a] = coeffList;
         const delta = b * b - 4 * a * c;
@@ -294,7 +421,7 @@ function solveEquation(body: string, originalInput: string, command?: string): M
     const decimalList = roots
       .map((r) => {
         try {
-          const num = Number(math.evaluate(r));
+          const num = Number(safeEvaluate(r));
           return Number.isFinite(num) ? formatDecimal(num) : null;
         } catch {
           return null;
@@ -494,7 +621,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
   // 7. Matrices
   if (command === '/matriz' || /\[\[/.test(normalized) || /\b(?:det|inv|transpose)\s*\(/.test(normalized)) {
     try {
-      const evaluated = math.evaluate(normalized);
+      const evaluated = safeEvaluate(normalized);
       const formatted = math.format(evaluated, { precision: 10 });
       const latex = Array.isArray(evaluated?.valueOf?.())
         ? safeToTex(formatted)
@@ -576,7 +703,7 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
     );
 
     if (!hasVariable) {
-      const numericVal = math.evaluate(normalized);
+      const numericVal = safeEvaluate(normalized);
       if (typeof numericVal === 'number') {
         if (!Number.isFinite(numericVal) || Number.isNaN(numericVal)) {
           return failResponse(rawInput, 'Divisão por zero ou resultado indefinido.', command);

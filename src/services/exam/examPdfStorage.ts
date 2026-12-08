@@ -10,7 +10,19 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { getConfig, MediaStorageNotConfiguredError } from '../anki/ankiMediaStorage';
 
-const localVaultDir = path.join(process.cwd(), 'data', 'vault');
+const localVaultDir = path.resolve(process.cwd(), 'data', 'vault');
+
+function resolveLocalExamPdfPath(fileId: string): string {
+  const cleanId = String(fileId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) {
+    throw new Error('INVALID_EXAM_FILE_ID');
+  }
+  const target = path.resolve(localVaultDir, `${cleanId}.pdf`);
+  if (!target.startsWith(localVaultDir + path.sep)) {
+    throw new Error('INVALID_EXAM_FILE_PATH');
+  }
+  return target;
+}
 
 function hmac(key: Buffer | string, value: string): Buffer {
   return crypto.createHmac('sha256', key).update(value).digest();
@@ -115,6 +127,7 @@ async function requestExamR2Object(
       method,
       headers,
       body: body ? new Uint8Array(body) : undefined,
+      signal: AbortSignal.timeout(30_000),
     });
     return response;
   } catch (err: any) {
@@ -151,10 +164,10 @@ export async function putExamPdf(
   // 1. Grava no cache local em disco (para leituras ultra-rápidas)
   try {
     if (!fs.existsSync(localVaultDir)) {
-      fs.mkdirSync(localVaultDir, { recursive: true });
+      fs.mkdirSync(localVaultDir, { recursive: true, mode: 0o700 });
     }
-    const localFilePath = path.join(localVaultDir, `${fileId}.pdf`);
-    fs.writeFileSync(localFilePath, storedBuffer);
+    const localFilePath = resolveLocalExamPdfPath(fileId);
+    fs.writeFileSync(localFilePath, storedBuffer, { mode: 0o600 });
   } catch (err) {
     console.warn('[Exam Storage] Falha ao gravar cache local do PDF:', err);
   }
@@ -185,7 +198,7 @@ export async function putExamPdf(
  * 3. Descomprime automaticamente em memória antes de entregar ao leitor.
  */
 export async function getExamPdf(userId: string, fileId: string): Promise<Buffer | null> {
-  const localFilePath = path.join(localVaultDir, `${fileId}.pdf`);
+  const localFilePath = resolveLocalExamPdfPath(fileId);
 
   // 1. Tenta recuperar do cache local em disco
   if (fs.existsSync(localFilePath)) {
@@ -213,9 +226,9 @@ export async function getExamPdf(userId: string, fileId: string): Promise<Buffer
     // Restaura o arquivo no cache local para que as próximas leituras sejam instantâneas
     try {
       if (!fs.existsSync(localVaultDir)) {
-        fs.mkdirSync(localVaultDir, { recursive: true });
+        fs.mkdirSync(localVaultDir, { recursive: true, mode: 0o700 });
       }
-      fs.writeFileSync(localFilePath, storedBuffer);
+      fs.writeFileSync(localFilePath, storedBuffer, { mode: 0o600 });
     } catch (cacheErr) {
       console.warn('[Exam Storage] Falha ao recriar cache local após busca no R2:', cacheErr);
     }
@@ -241,7 +254,7 @@ export async function deleteExamPdf(userId: string, fileId: string): Promise<voi
   }
 
   // 2. Purga do cache local
-  const localFilePath = path.join(localVaultDir, `${fileId}.pdf`);
+  const localFilePath = resolveLocalExamPdfPath(fileId);
   if (fs.existsSync(localFilePath)) {
     try {
       fs.unlinkSync(localFilePath);

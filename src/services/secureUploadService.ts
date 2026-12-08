@@ -300,7 +300,9 @@ export class SecureUploadService {
       };
     }
 
-    // 2. Engine Heurística de Assinaturas e Padrões de Alta Precisão
+    // 2. Engine Heurística de Assinaturas e Padrões de Alta Precisão (varredura integral em blocos com sobreposição)
+    const CHUNK_SIZE = 256 * 1024;
+    const OVERLAP = 512;
     for (const item of MALICIOUS_PATTERNS) {
       if (Buffer.isBuffer(item.pattern)) {
         if (buffer.subarray(0, item.pattern.length).equals(item.pattern)) {
@@ -312,15 +314,18 @@ export class SecureUploadService {
           };
         }
       } else if (item.pattern instanceof RegExp) {
-        // Converte trechos seguros em string para inspecionar
-        const sampleText = buffer.subarray(0, Math.min(buffer.length, 65536)).toString('binary');
-        if (item.pattern.test(sampleText)) {
-          return {
-            isClean: false,
-            scanner: 'HeuristicSignatureEngine',
-            threatName: item.name,
-            details: { reason: `Pattern match: ${item.name}` },
-          };
+        for (let offset = 0; offset < buffer.length; offset += CHUNK_SIZE - OVERLAP) {
+          const end = Math.min(buffer.length, offset + CHUNK_SIZE);
+          const sampleText = buffer.subarray(offset, end).toString('binary');
+          if (item.pattern.test(sampleText)) {
+            return {
+              isClean: false,
+              scanner: 'HeuristicSignatureEngine',
+              threatName: item.name,
+              details: { reason: `Pattern match: ${item.name}` },
+            };
+          }
+          if (end >= buffer.length) break;
         }
       }
     }
@@ -502,11 +507,17 @@ export class SecureUploadService {
       return { authorized: false, error: 'Arquivo ainda em processamento ou em quarentena.' };
     }
 
-    if (!fs.existsSync(file.storagePath)) {
+    const resolvedVault = path.resolve(this.limits.vaultDir);
+    const resolvedFile = path.resolve(file.storagePath);
+    if (!resolvedFile.startsWith(resolvedVault + path.sep)) {
+      return { authorized: false, error: 'Caminho de arquivo inválido.' };
+    }
+
+    if (!fs.existsSync(resolvedFile)) {
       return { authorized: false, error: 'Arquivo físico não encontrado no repositório seguro.' };
     }
 
-    const buffer = fs.readFileSync(file.storagePath);
+    const buffer = fs.readFileSync(resolvedFile);
     return { authorized: true, file, buffer };
   }
 
@@ -539,7 +550,9 @@ export class SecureUploadService {
             const width = buffer.readUInt16BE(offset + 7);
             return { width, height };
           }
+          if (offset + 3 >= buffer.length) break;
           const length = buffer.readUInt16BE(offset + 2);
+          if (length < 2) break;
           offset += 2 + length;
         }
       }

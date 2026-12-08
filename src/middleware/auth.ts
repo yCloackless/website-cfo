@@ -15,12 +15,13 @@ type VerifySession = (token?: string | null) => TerminalSession;
 
 export function createAuthMiddlewares(verifySession: VerifySession) {
   function cookieToken(req: Request): string | null {
+    const expectedCookieName = process.env.NODE_ENV === 'production' ? '__Host-cfo_session' : 'cfo_session';
     const raw = req.headers.cookie || '';
     for (const part of raw.split(';')) {
       const separator = part.indexOf('=');
       if (separator < 0) continue;
       const name = part.slice(0, separator).trim();
-      if (name !== '__Host-cfo_session' && name !== 'cfo_session') continue;
+      if (name !== expectedCookieName) continue;
       try { return decodeURIComponent(part.slice(separator + 1).trim()); } catch { return null; }
     }
     return null;

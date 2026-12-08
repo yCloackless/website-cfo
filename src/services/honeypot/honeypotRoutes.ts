@@ -14,9 +14,9 @@ import { detectHoneytoken } from './honeytokens';
 
 export const honeypotRouter = Router();
 
-// Body parsers com escopo exclusivo para rotas de formulário e payload de decoy
-const honeypotUrlencodedParser = express.urlencoded({ extended: false });
-const honeypotJsonParser = express.json();
+// Body parsers com escopo exclusivo e limite estrito para rotas de formulário e payload de decoy
+const honeypotUrlencodedParser = express.urlencoded({ extended: false, limit: '16kb' });
+const honeypotJsonParser = express.json({ limit: '16kb' });
 
 function isTrustedEdge(req: Request): boolean {
   const trust = req.app?.get('trust proxy fn');
@@ -40,6 +40,7 @@ function extractClientIp(req: Request): string {
 const honeypotIpHitTracker = new Map<string, { count: number; resetAt: number }>();
 const HONEYPOT_RATE_LIMIT_WINDOW_MS = 60_000;
 const HONEYPOT_RATE_LIMIT_CLEANUP_INTERVAL_MS = 60_000;
+const MAX_HONEYPOT_TRACKED_IPS = 10_000;
 
 export function cleanupExpiredHoneypotRateLimitEntries(now = Date.now()): number {
   let removed = 0;
@@ -66,6 +67,13 @@ export function honeypotRateLimiter(req: Request, res: Response, next: NextFunct
   const entry = honeypotIpHitTracker.get(ip);
 
   if (!entry || now > entry.resetAt) {
+    if (honeypotIpHitTracker.size >= MAX_HONEYPOT_TRACKED_IPS) {
+      cleanupExpiredHoneypotRateLimitEntries(now);
+      if (honeypotIpHitTracker.size >= MAX_HONEYPOT_TRACKED_IPS) {
+        const oldestKey = honeypotIpHitTracker.keys().next().value;
+        if (oldestKey) honeypotIpHitTracker.delete(oldestKey);
+      }
+    }
     honeypotIpHitTracker.set(ip, { count: 1, resetAt: now + HONEYPOT_RATE_LIMIT_WINDOW_MS });
     return next();
   }

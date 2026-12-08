@@ -34,8 +34,19 @@ const APP_NAME = 'CFO CBMERJ';
 // Templates de E-mail
 // ---------------------------------------------------------------------------
 
+function escapeEmailHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function buildPasswordResetEmail(code: string, username: string): { subject: string; html: string; text: string } {
   const subject = `${APP_NAME} — Código de Recuperação de Senha`;
+  const safeUsernameHtml = escapeEmailHtml(username);
+  const safeCodeHtml = escapeEmailHtml(code);
 
   const html = `
 <!DOCTYPE html>
@@ -64,7 +75,7 @@ function buildPasswordResetEmail(code: string, username: string): { subject: str
           <tr>
             <td style="padding:40px;">
               <p style="margin:0 0 16px;color:#94a3b8;font-size:15px;">
-                Olá, <strong style="color:#e2e8f0;">${username}</strong>
+                Olá, <strong style="color:#e2e8f0;">${safeUsernameHtml}</strong>
               </p>
               <p style="margin:0 0 28px;color:#94a3b8;font-size:15px;line-height:1.6;">
                 Recebemos uma solicitação de recuperação de senha para sua conta.
@@ -76,7 +87,7 @@ function buildPasswordResetEmail(code: string, username: string): { subject: str
                   Código de Recuperação
                 </p>
                 <div style="font-size:42px;font-weight:800;letter-spacing:12px;color:#3b82f6;font-family:'Courier New',monospace;">
-                  ${code}
+                  ${safeCodeHtml}
                 </div>
                 <p style="margin:12px 0 0;color:#64748b;font-size:12px;">
                   ⏱ Válido por <strong style="color:#f59e0b;">15 minutos</strong> · Uso único
