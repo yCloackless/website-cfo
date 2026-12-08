@@ -31,6 +31,7 @@ export interface BackendCalendarStatus {
   apiOperational?: boolean | null;
   apiErrorMessage?: string | null;
   enableUrl?: string | null;
+  statusCheckFailed?: boolean;
 }
 
 /**
@@ -53,6 +54,7 @@ export async function getBackendCalendarStatus(): Promise<BackendCalendarStatus>
     hasRefreshToken: false,
     needsClientSecret: false,
     clientIdConfigured: false,
+    statusCheckFailed: true,
   };
 }
 

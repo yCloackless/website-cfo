@@ -42,14 +42,14 @@ export class StudentLearningService {
     confidenceScore?: number | null;
     errorType?: StudentErrorType | null;
   }): { attemptId: string; isCorrect: boolean; knowledge: KnowledgeRow } {
-    const question = this.db.prepare('SELECT * FROM exam_questions WHERE id = ?').get(data.questionId) as any;
+    const question = this.db.prepare('SELECT * FROM exam_questions WHERE id = ? AND user_id = ?').get(data.questionId, data.userId) as any;
     if (!question) throw new Error('QUESTION_NOT_FOUND');
     if (!question.correct_option) throw new Error('QUESTION_HAS_NO_OFFICIAL_ANSWER');
     const selected = String(data.selectedOption || '').trim().toUpperCase();
     if (!/^[A-E]$/.test(selected)) throw new Error('INVALID_SELECTED_OPTION');
     const responseSeconds = data.responseSeconds == null ? null : Math.max(0, Math.round(Number(data.responseSeconds)));
     const confidence = data.confidenceScore == null ? null : Math.min(1, Math.max(0, Number(data.confidenceScore)));
-    const isCorrect = selected === question.correct_option ? 1 : 0;
+    const isCorrect = selected === question.correct_option;
     const errorType = isCorrect ? null : (data.errorType || 'UNKNOWN');
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -66,14 +66,14 @@ export class StudentLearningService {
           selected_option, is_correct, response_seconds, confidence_score, error_type, simulation_id, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(id, data.userId, question.id, question.exam_id, question.discipline, question.topic, question.subtopic,
-        selected, isCorrect, responseSeconds, confidence, errorType, data.simulationId || null, now);
+        selected, isCorrect ? '1' : '0', responseSeconds, confidence, errorType, data.simulationId || null, now);
       const knowledge = this.recalculate(data.userId, question.discipline, question.topic, question.subtopic);
       const intervalDays = isCorrect ? 3 : 1;
       const dueAt = new Date(Date.now() + intervalDays * 86400000).toISOString();
       this.db.prepare(`INSERT INTO student_revisions (id, user_id, question_id, discipline, topic, subtopic, due_at, interval_days, status, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PERFORMANCE', ?, ?)`)
         .run(crypto.randomUUID(), data.userId, question.id, question.discipline, question.topic, question.subtopic, dueAt, intervalDays, now, now);
       this.db.exec('COMMIT;');
-      return { attemptId: id, isCorrect: Boolean(isCorrect), knowledge };
+      return { attemptId: id, isCorrect, knowledge };
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch {}
       throw error;
@@ -192,7 +192,8 @@ export class StudentLearningService {
     const recommendations: any[] = [];
     for (const topicKey of weakTopics) {
       const [discipline, topic] = topicKey.split('\u0000');
-      const candidate = this.db.prepare(`SELECT q.id, q.discipline, q.topic, q.subtopic, COALESCE(k.mastery_score, 0) AS mastery_score FROM exam_questions q LEFT JOIN student_knowledge_profiles k ON k.user_id = ? AND k.discipline = q.discipline AND k.topic = q.topic AND k.subtopic = q.subtopic WHERE q.user_id = ? AND q.discipline = ? AND q.topic = ? AND q.id NOT IN (${questionIds.map(() => '?').join(',')}) ORDER BY mastery_score ASC, q.updated_at DESC LIMIT 2`).all(userId, userId, discipline, topic, ...questionIds) as any[];
+      const notInClause = questionIds.length > 0 ? ` AND q.id NOT IN (${questionIds.map(() => '?').join(',')})` : '';
+      const candidate = this.db.prepare(`SELECT q.id, q.discipline, q.topic, q.subtopic, COALESCE(k.mastery_score, 0) AS mastery_score FROM exam_questions q LEFT JOIN student_knowledge_profiles k ON k.user_id = ? AND k.discipline = q.discipline AND k.topic = q.topic AND k.subtopic = q.subtopic WHERE q.user_id = ? AND q.discipline = ? AND q.topic = ?${notInClause} ORDER BY mastery_score ASC, q.updated_at DESC LIMIT 2`).all(userId, userId, discipline, topic, ...questionIds) as any[];
       recommendations.push(...candidate.map((candidateQuestion) => ({ id: candidateQuestion.id, discipline: candidateQuestion.discipline, topic: candidateQuestion.topic, subtopic: candidateQuestion.subtopic, masteryScore: Number(candidateQuestion.mastery_score || 0), reason: 'Reforço recomendado após erro neste tópico.' })));
     }
     return { id: row.id, mode: row.mode, status: row.status, questionIds, questions, startedAt: row.started_at, completedAt: row.completed_at, createdAt: row.created_at, analysis: { answered: attemptRows.length, correct, wrong: attemptRows.length - correct, accuracyPercent: attemptRows.length ? Math.round((correct / attemptRows.length) * 100) : 0, averageResponseSeconds: responseValues.length ? Math.round(responseValues.reduce((sum, value) => sum + value, 0) / responseValues.length) : null, byDiscipline: Array.from(byDiscipline.entries()).map(([discipline, score]) => ({ discipline, ...score })), recommendations } };

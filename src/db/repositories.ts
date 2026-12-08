@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { encryptField, decryptField } from '../utils/storedJsonCrypto';
 import {
   DbUser,
   DbProfile,
@@ -121,8 +122,8 @@ export class UserRepository {
         data.passwordHash,
         role,
         status,
-        data.canAccessNotion || role === 'admin' ? 1 : 0,
-        data.canAccessIfrj || role === 'admin' ? 1 : 0,
+        data.canAccessNotion || role === 'admin' ? '1' : '0',
+        data.canAccessIfrj || role === 'admin' ? '1' : '0',
         now,
         now
       );
@@ -199,7 +200,7 @@ export class UserRepository {
 
   public updateIfrjAccess(userId: string, canAccessIfrj: boolean): void {
     const now = new Date().toISOString();
-    this.db.prepare('UPDATE users SET can_access_ifrj = ?, updated_at = ? WHERE id = ?').run(canAccessIfrj ? 1 : 0, now, userId);
+    this.db.prepare('UPDATE users SET can_access_ifrj = ?, updated_at = ? WHERE id = ?').run(canAccessIfrj ? '1' : '0', now, userId);
   }
 
   public deleteById(userId: string): boolean {
@@ -225,7 +226,7 @@ export class UserRepository {
     // 1. Anonymize user record
     this.db.prepare(
       `UPDATE users
-       SET email = ?, username = ?, password_hash = ?, status = 'suspended', can_access_notion = FALSE, updated_at = ?
+       SET email = ?, username = ?, password_hash = ?, status = 'suspended', can_access_notion = FALSE, can_access_ifrj = FALSE, updated_at = ?
        WHERE id = ?`
     ).run(anonEmail, anonUsername, unmatchableHash, now, userId);
 
@@ -236,19 +237,24 @@ export class UserRepository {
        WHERE user_id = ?`
     ).run(now, userId);
 
-    // 3. Clear sessions, locks, resets and personal transient states
-    const safeDelete = (sql: string, id: string) => {
+    // 3. Clear sessions, locks, resets, personal diary/study data and transient states
+    const safeRun = (sql: string, ...args: Array<string | number | null>) => {
       try {
-        this.db.prepare(sql).run(id);
+        this.db.prepare(sql).run(...args);
       } catch {}
     };
 
-    safeDelete('DELETE FROM sessions WHERE user_id = ?', userId);
-    safeDelete('DELETE FROM cadet_session_locks WHERE user_id = ?', userId);
-    safeDelete('DELETE FROM password_resets WHERE user_id = ?', userId);
-    safeDelete('DELETE FROM admin_recovery_codes WHERE user_id = ?', userId);
-    safeDelete('DELETE FROM user_state_snapshots WHERE user_id = ?', userId);
-    safeDelete('DELETE FROM security_notifications WHERE user_id = ?', userId);
+    safeRun('DELETE FROM sessions WHERE user_id = ?', userId);
+    safeRun('DELETE FROM cadet_session_locks WHERE user_id = ?', userId);
+    safeRun('DELETE FROM password_resets WHERE user_id = ?', userId);
+    safeRun('DELETE FROM admin_recovery_codes WHERE user_id = ?', userId);
+    safeRun('DELETE FROM user_state_snapshots WHERE user_id = ?', userId);
+    safeRun('DELETE FROM security_notifications WHERE user_id = ?', userId);
+    safeRun('DELETE FROM study_diary_entries WHERE user_id = ?', userId);
+    safeRun('DELETE FROM student_study_profiles WHERE user_id = ?', userId);
+    safeRun('DELETE FROM student_ai_analyses WHERE user_id = ?', userId);
+    safeRun('DELETE FROM student_report_cards WHERE user_id = ?', userId);
+    safeRun('UPDATE privacy_requests SET email = ? WHERE user_id = ?', anonEmail, userId);
 
     return true;
   }
@@ -334,7 +340,7 @@ export class UserRepository {
       updatedAt: r.updated_at,
       fullName: r.full_name ?? null,
       avatarUrl: r.avatar_url ?? null,
-      phone: r.phone ?? null,
+      phone: typeof r.phone === 'string' && r.phone ? (() => { try { return decryptField(r.phone, `profile:${r.id}:phone`); } catch { return null; } })() : null,
     }));
 
     return { items, total, page, limit, totalPages };
@@ -414,23 +420,27 @@ export class ProfileRepository {
       const targetExam = data.targetExam !== undefined ? data.targetExam : existing.targetExam;
       const bio = data.bio !== undefined ? data.bio : existing.bio;
       const avatarUrl = data.avatarUrl !== undefined ? data.avatarUrl : existing.avatarUrl;
+      const storedPhone = phone ? encryptField(phone, `profile:${data.userId}:phone`) : null;
+      const storedBio = bio ? encryptField(bio, `profile:${data.userId}:bio`) : null;
 
       this.db
         .prepare(
           `UPDATE profiles SET full_name = ?, phone = ?, target_exam = ?, bio = ?, avatar_url = ?, updated_at = ?
            WHERE user_id = ?`
         )
-        .run(fullName, phone ?? null, targetExam ?? null, bio ?? null, avatarUrl ?? null, now, data.userId);
+        .run(fullName, storedPhone, targetExam ?? null, storedBio, avatarUrl ?? null, now, data.userId);
       return this.findByUserId(data.userId)!;
     }
 
     const id = crypto.randomUUID();
+    const storedPhone = data.phone ? encryptField(data.phone, `profile:${data.userId}:phone`) : null;
+    const storedBio = data.bio ? encryptField(data.bio, `profile:${data.userId}:bio`) : null;
     this.db
       .prepare(
         `INSERT INTO profiles (id, user_id, full_name, phone, target_exam, bio, avatar_url, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, data.userId, data.fullName, data.phone ?? null, data.targetExam ?? null, data.bio ?? null, data.avatarUrl ?? null, now, now);
+      .run(id, data.userId, data.fullName, storedPhone, data.targetExam ?? null, storedBio, data.avatarUrl ?? null, now, now);
 
     return this.findByUserId(data.userId)!;
   }
@@ -455,13 +465,21 @@ export class ProfileRepository {
   public findByUserId(userId: string): DbProfile | null {
     const row = this.db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(userId) as any;
     if (!row) return null;
+    const decryptSafe = (val: unknown, field: 'phone' | 'bio'): string | null => {
+      if (typeof val !== 'string' || !val) return null;
+      try {
+        return decryptField(val, `profile:${row.user_id}:${field}`);
+      } catch {
+        return null;
+      }
+    };
     return {
       id: row.id,
       userId: row.user_id,
       fullName: row.full_name,
-      phone: row.phone,
+      phone: decryptSafe(row.phone, 'phone'),
       targetExam: row.target_exam,
-      bio: row.bio,
+      bio: decryptSafe(row.bio, 'bio'),
       avatarUrl: row.avatar_url,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -484,7 +502,7 @@ export class ProductRepository {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const currency = data.currency || 'BRL';
-    const isActive = data.isActive !== false ? 1 : 0;
+    const isActive = data.isActive !== false ? '1' : '0';
 
     this.db
       .prepare(
@@ -1495,6 +1513,19 @@ export class SessionRepository {
       isExpired: false,
       isValid: true,
     }));
+  }
+
+  public isSessionActiveById(sessionId: string, userId: string): boolean {
+    if (!sessionId || !userId) return false;
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT id FROM sessions
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?
+         LIMIT 1`
+      )
+      .get(sessionId, userId, now);
+    return Boolean(row);
   }
 
   public revokeSessionById(sessionId: string): boolean {
@@ -3036,7 +3067,7 @@ export class QuestionAuditRepository {
         data.questionId,
         data.detector,
         data.confidence,
-        isManual,
+        isManual ? '1' : '0',
         data.userId ?? null,
         prevJson,
         newJson,

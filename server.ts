@@ -137,6 +137,7 @@ import { logR2StartupCheck } from "./src/services/anki/ankiMediaStorage";
 import { isValidImportance, normalizeImportance } from "./src/services/anki/ankiImportance";
 import { createMathRouter } from "./src/routes/mathRouter";
 import { createDiaryRouter } from "./src/routes/diaryRouter";
+import { DiaryRepository } from "./src/db/diaryRepository";
 import { encryptStoredJson, decryptStoredJson } from "./src/utils/storedJsonCrypto";
 import { DEFAULT_CFO_SUBJECTS } from "./src/data/cfoSubjects";
 
@@ -735,7 +736,13 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
   // Verifica se a origem possui bloqueio temporário ativo com TTL (ex: por gatilho de alta gravidade da camada de decepção)
   const allowlistKey = process.env.SECURITY_TEST_ALLOWLIST_KEY;
-  const isBypass = Boolean(allowlistKey && req.headers['x-security-scan-bypass'] === allowlistKey);
+  const suppliedBypass = typeof req.headers['x-security-scan-bypass'] === 'string' ? req.headers['x-security-scan-bypass'] : '';
+  const isBypass = Boolean(
+    allowlistKey &&
+    suppliedBypass &&
+    Buffer.byteLength(suppliedBypass) === Buffer.byteLength(allowlistKey) &&
+    crypto.timingSafeEqual(Buffer.from(suppliedBypass), Buffer.from(allowlistKey))
+  );
   // Arquivos de build com hash em /assets/ sao publicos e imutaveis (sem dados de
   // usuario). Pular a consulta ao banco aqui evita uma ida e volta de rede por
   // arquivo JS/CSS. APIs e paginas continuam passando pela verificacao abaixo.
@@ -1078,6 +1085,8 @@ function openAiStructuredText(data: any): string {
 }
 
 async function runStudentOpenAI(args: { userId: string; type: string; prompt: string; schema: Record<string, unknown>; file?: { buffer: Buffer; mimeType: string; filename: string }; report?: boolean }): Promise<{ data?: any; error?: string }> {
+  const externalAiEnabled = process.env.ENABLE_EXTERNAL_AI === 'true' || process.env.NODE_ENV !== 'production';
+  if (!externalAiEnabled) return { error: 'AI_UNAVAILABLE' };
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) return { error: 'AI_UNAVAILABLE' };
   if (!studentStudyRepoInstance.reserveAiRequest(args.userId, { requests: studentAiMaxRequestsPerDay, reports: studentAiMaxReportAnalysesPerDay }, Boolean(args.report))) return { error: 'AI_LIMIT_REACHED' };
@@ -1288,6 +1297,8 @@ function clearCalendarSession(): void {
   }
 }
 
+let calendarTokenRefreshPromise: Promise<string | null> | null = null;
+
 /**
  * Retorna um access_token válido e renovado automaticamente se expirado.
  */
@@ -1303,45 +1314,56 @@ async function getValidCalendarAccessToken(clientToken?: string): Promise<string
       return session.access_token;
     }
 
-    // Token expirado ou próximo de expirar: renovação automática com refresh_token
+    // Token expirado ou próximo de expirar: renovação automática com refresh_token (deduplicada)
     if (session.refresh_token && GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
-      try {
-        console.log("Renovando token do Google Agenda silenciosamente via refresh_token no backend...");
-        const refreshResp = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            client_id: GOOGLE_CLIENT_ID,
-            client_secret: GOOGLE_CLIENT_SECRET,
-            refresh_token: session.refresh_token,
-            grant_type: "refresh_token",
-          }),
-        });
+      if (!calendarTokenRefreshPromise) {
+        calendarTokenRefreshPromise = (async () => {
+          try {
+            console.log("Renovando token do Google Agenda silenciosamente via refresh_token no backend...");
+            const refreshResp = await fetch("https://oauth2.googleapis.com/token", {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({
+                client_id: GOOGLE_CLIENT_ID,
+                client_secret: GOOGLE_CLIENT_SECRET,
+                refresh_token: session.refresh_token!,
+                grant_type: "refresh_token",
+              }),
+              signal: AbortSignal.timeout(10000),
+            });
 
-        if (refreshResp.ok) {
-          const freshData = (await refreshResp.json()) as any;
-          session.access_token = freshData.access_token;
-          session.expiry_date = now + (freshData.expires_in || 3600) * 1000;
-          if (freshData.refresh_token) {
-            session.refresh_token = freshData.refresh_token;
+            if (refreshResp.ok) {
+              const freshData = (await refreshResp.json()) as any;
+              session.access_token = freshData.access_token;
+              session.expiry_date = Date.now() + (freshData.expires_in || 3600) * 1000;
+              if (freshData.refresh_token) {
+                session.refresh_token = freshData.refresh_token;
+              }
+              session.updatedAt = new Date().toISOString();
+              saveCalendarSession(session);
+              console.log("Token do Google Agenda renovado com sucesso!");
+              return session.access_token;
+            } else {
+              const errData = (await refreshResp.json().catch(() => ({}))) as any;
+              const errCode = errData?.error || 'provider_error';
+              console.warn("Falha ao renovar token do Google:", errCode);
+              // Clear revoked/expired refresh tokens so status reports disconnected instead of silently looping on dead credentials.
+              if (errCode === 'invalid_grant') {
+                clearCalendarSession();
+              }
+            }
+          } catch (err) {
+            console.error("Erro durante renovação de token do Google Agenda.");
           }
-          session.updatedAt = new Date().toISOString();
-          saveCalendarSession(session);
-          console.log("Token do Google Agenda renovado com sucesso!");
-          return session.access_token;
-        } else {
-          const errData = (await refreshResp.json().catch(() => ({}))) as any;
-          const errCode = errData?.error || 'provider_error';
-          console.warn("Falha ao renovar token do Google:", errCode);
-          // Clear revoked/expired refresh tokens so status reports disconnected instead of silently looping on dead credentials.
-          if (errCode === 'invalid_grant') {
-            clearCalendarSession();
-            return clientToken || null;
-          }
-        }
-      } catch (err) {
-        console.error("Erro durante renovação de token do Google Agenda.");
+          return null;
+        })().finally(() => {
+          calendarTokenRefreshPromise = null;
+        });
       }
+
+      const refreshed = await calendarTokenRefreshPromise;
+      if (refreshed) return refreshed;
+      if (!readCalendarSession()) return clientToken || null;
     }
 
     // Never return a known-expired access_token after refresh failed.
@@ -1539,7 +1561,7 @@ function logSecurityEvent(
     const ip = getClientIp(req);
     const userAgent = (req.headers["user-agent"] as string) || null;
     const actorUser = (req as any).user;
-    const actorUserId = event.actorUserId ?? (actorUser?.id || null);
+    const actorUserId = event.actorUserId ?? (actorUser?.userId || actorUser?.id || null);
 
     const loggedEvent = auditRepoInstance.log({
       action: event.action,
@@ -1766,25 +1788,58 @@ function verifyStepUpToken(token?: string | null): { valid: boolean; username?: 
   }
 }
 
-function createLoginChallenge(user: DbUser): string {
-  const payload = Buffer.from(JSON.stringify({ userId: user.id, purpose: 'admin_login_2fa', exp: Date.now() + 300_000 })).toString('base64url');
+const usedLoginChallenges = new Map<string, number>();
+function pruneUsedLoginChallenges(now = Date.now()): void {
+  for (const [jti, exp] of usedLoginChallenges) {
+    if (exp <= now) usedLoginChallenges.delete(jti);
+  }
+  if (usedLoginChallenges.size > 5000) {
+    const oldestKey = usedLoginChallenges.keys().next().value;
+    if (oldestKey) usedLoginChallenges.delete(oldestKey);
+  }
+}
+
+function createLoginChallenge(user: DbUser, clientIp?: string): string {
+  const ipHash = clientIp
+    ? crypto.createHmac('sha256', getSecurityConfig().sessionSecret).update(clientIp.trim().replace(/^::ffff:/, '')).digest('base64url').slice(0, 24)
+    : null;
+  const payload = Buffer.from(JSON.stringify({
+    jti: crypto.randomBytes(16).toString('base64url'),
+    userId: user.id,
+    ipHash,
+    purpose: 'admin_login_2fa',
+    exp: Date.now() + 300_000,
+  })).toString('base64url');
   const signature = crypto.createHmac('sha256', getSecurityConfig().sessionSecret).update(`login2fa:${payload}`).digest('base64url');
   return `${payload}.${signature}`;
 }
 
-function verifyLoginChallenge(challenge?: unknown): DbUser | null {
+function verifyLoginChallenge(challenge?: unknown, clientIp?: string, consume = false): DbUser | null {
   if (typeof challenge !== 'string') return null;
   const [payload, signature, extra] = challenge.split('.');
   if (!payload || !signature || extra) return null;
-  const expected = crypto.createHmac('sha256', getSecurityConfig().sessionSecret).update(`login2fa:${payload}`).digest('base64url');
+  const secret = getSecurityConfig().sessionSecret;
+  const expected = crypto.createHmac('sha256', secret).update(`login2fa:${payload}`).digest('base64url');
   const actualBuffer = Buffer.from(signature);
   const expectedBuffer = Buffer.from(expected);
   if (actualBuffer.length !== expectedBuffer.length || !crypto.timingSafeEqual(actualBuffer, expectedBuffer)) return null;
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (decoded.purpose !== 'admin_login_2fa' || !decoded.exp || Date.now() > decoded.exp) return null;
+    const now = Date.now();
+    if (decoded.purpose !== 'admin_login_2fa' || !decoded.exp || now > decoded.exp) return null;
+    if (typeof decoded.jti !== 'string' || !decoded.jti) return null;
+    pruneUsedLoginChallenges(now);
+    if (usedLoginChallenges.has(decoded.jti)) return null;
+    if (decoded.ipHash && clientIp) {
+      const currentIpHash = crypto.createHmac('sha256', secret).update(clientIp.trim().replace(/^::ffff:/, '')).digest('base64url').slice(0, 24);
+      if (currentIpHash !== decoded.ipHash) return null;
+    }
     const user = userRepoInstance.findById(String(decoded.userId || ''));
-    return user?.role === 'admin' && user.status === 'active' ? user : null;
+    if (user?.role === 'admin' && user.status === 'active') {
+      if (consume) usedLoginChallenges.set(decoded.jti, Number(decoded.exp));
+      return user;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -1816,7 +1871,9 @@ function cleanupUsedTotpCodes(): void {
 }
 
 function verifyTotpToken(token: string, secret: string): boolean {
+  if (typeof token !== 'string' || typeof secret !== 'string') return false;
   const cleanToken = token.trim().replace(/[\s-]+/g, "");
+  if (!/^\d{6}$/.test(cleanToken)) return false;
 
   // Proteção anti-replay: mesmo código não pode ser reutilizado no mesmo ciclo
   if (usedTotpCodes.has(cleanToken)) {
@@ -2890,8 +2947,8 @@ app.post("/api/auth/register", registrationLimiter, async (req: Request, res: Re
     if (!cleanKey || !cleanEmail || !cleanEmail.includes('@') || !/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
       return res.status(400).json({ success: false, error: 'INVALID_FIELDS', message: 'Informe uma chave válida, e-mail e username válidos.' });
     }
-    if (typeof password !== 'string' || password.length < 8) {
-      return res.status(400).json({ success: false, error: 'WEAK_PASSWORD', message: 'A senha deve possuir pelo menos 8 caracteres.' });
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      return res.status(400).json({ success: false, error: 'WEAK_PASSWORD', message: 'A senha deve possuir entre 8 e 128 caracteres.' });
     }
 
     const keyHash = crypto.createHash('sha256').update(cleanKey, 'utf8').digest('hex');
@@ -3062,7 +3119,7 @@ app.post("/api/auth/check-credentials", authLimiter, (req, res, next) => loginId
         success: true,
         message: "Credenciais válidas. Prossiga para o código Authenticator.",
         requireTotp: true,
-        challenge: createLoginChallenge(dbUser),
+        challenge: createLoginChallenge(dbUser, clientIp),
       });
     }
 
@@ -3102,7 +3159,7 @@ app.post("/api/auth/verify-2fa", twoFactorLimiter, (req, res, next) => loginIden
     const { username, email, password, token, recoveryCode, rememberMe, turnstileToken, challenge } = req.body || {};
     const inputUser = (email || username || "").trim().toLowerCase();
     const clientIp = getClientIp(req);
-    const challengedUser = verifyLoginChallenge(challenge);
+    const challengedUser = verifyLoginChallenge(challenge, clientIp, false);
     const isAdmIp = isAdminIp(clientIp) || Boolean(challengedUser);
 
     if (!inputUser || !password) {
@@ -3207,6 +3264,10 @@ app.post("/api/auth/verify-2fa", twoFactorLimiter, (req, res, next) => loginIden
       authMethod = "RECOVERY_CODE";
     }
 
+    if (challengedUser && challenge) {
+      verifyLoginChallenge(challenge, clientIp, true);
+    }
+
     const session = createTerminalSession(cleanUser, rememberMe !== false, "admin");
     setSessionCookie(res, session.token, session.expiresAt);
     logSecurityEvent(req, {
@@ -3255,7 +3316,7 @@ app.post("/api/auth/activate-2fa", twoFactorLimiter, async (req: Request, res: R
     }
 
     const { token } = req.body || {};
-    if (!token || token.trim().length !== 6) {
+    if (typeof token !== "string" || token.trim().length !== 6) {
       return res.status(400).json({ error: "INVALID_CODE", message: "Digite o código de 6 dígitos gerado no Google Authenticator." });
     }
 
@@ -3271,6 +3332,13 @@ app.post("/api/auth/activate-2fa", twoFactorLimiter, async (req: Request, res: R
     // Ativa permanentemente o 2FA
     config.is2faActive = true;
     saveSecurityConfig(config);
+    logSecurityEvent(req, {
+      action: "2FA_ACTIVATED",
+      actor: sessionResult.username || ADMIN_USER,
+      actorUserId: sessionResult.userId || null,
+      resource: "/api/auth/activate-2fa",
+      status: "SUCCESS",
+    });
     console.log(`[Terminal CFO CBMERJ] ✅ 2FA ATIVADO PERMANENTEMENTE PARA ${ADMIN_USER}!`);
 
     return res.json({
@@ -3289,7 +3357,7 @@ app.post("/api/auth/verify-session", (req: Request, res: Response) => {
   const token = requestSessionToken(req);
 
   const result = verifyTerminalSession(token);
-  if (!result.valid) {
+  if (!result.valid || result.authScope === 'extension') {
     return res.status(401).json({ valid: false, message: "Sessão expirada ou terminal bloqueado." });
   }
 
@@ -3364,7 +3432,12 @@ app.post("/api/auth/impersonation/stop", requireUserAuth, (req: Request, res: Re
     const token = requestSessionToken(req) || '';
     if (token) sessionRepoInstance.revokeSession(token);
     const adminUser = userRepoInstance.findById(session.impersonatedByUserId);
-    if (!adminUser || adminUser.role !== 'admin' || adminUser.status !== 'active') {
+    const parentStillActive = Boolean(
+      session.parentSessionId &&
+      adminUser &&
+      sessionRepoInstance.isSessionActiveById(session.parentSessionId, adminUser.id)
+    );
+    if (!adminUser || adminUser.role !== 'admin' || adminUser.status !== 'active' || !parentStillActive) {
       clearSessionCookie(res);
       return res.status(403).json({ success: false, message: 'A sessao administrativa original nao esta mais disponivel.' });
     }
@@ -3419,10 +3492,10 @@ app.post("/api/auth/forgot-password", authLimiter, async (req: Request, res: Res
     const result = await authServiceInstance.requestPasswordReset(email, clientIp);
     logSecurityEvent(req, {
       action: "PASSWORD_RESET_REQUEST",
-      actor: (email || "").trim().toLowerCase() || "unknown",
+      actor: typeof email === "string" && email.trim() ? maskSensitiveText(email.trim().toLowerCase()) : "unknown",
       resource: "/api/auth/forgot-password",
       status: "SUCCESS",
-      details: { email },
+      details: { requested: true },
     });
     // 🛡️ Segurança: debugCode NUNCA é retornado em produção ou desenvolvimento
     const isTest = process.env.NODE_ENV === 'test';
@@ -3440,6 +3513,9 @@ app.post("/api/auth/forgot-password", authLimiter, async (req: Request, res: Res
 app.post("/api/auth/reset-password", authLimiter, async (req: Request, res: Response) => {
   try {
     const { email, code, newPassword } = req.body || {};
+    if (typeof email !== "string" || typeof code !== "string" || typeof newPassword !== "string") {
+      return res.status(400).json({ success: false, message: "E-mail, código e nova senha são obrigatórios." });
+    }
     const clientIp = getClientIp(req);
     const result = await authServiceInstance.confirmPasswordReset(email, code, newPassword, clientIp);
     logSecurityEvent(req, {
@@ -3463,6 +3539,9 @@ app.post("/api/auth/change-password", requireUserAuth, async (req: Request, res:
   try {
     const user = (req as any).user;
     const { currentPassword, newPassword } = req.body || {};
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string") {
+      return res.status(400).json({ success: false, message: "Informe a senha atual e a nova senha." });
+    }
     const clientIp = getClientIp(req);
 
     const result = await authServiceInstance.changePassword(user.userId || user.username, currentPassword, newPassword, clientIp);
@@ -3490,7 +3569,7 @@ app.post("/api/auth/update-email", requireUserAuth, async (req: Request, res: Re
     const { newEmail, currentPassword } = req.body || {};
     const clientIp = getClientIp(req);
 
-    if (!currentPassword) {
+    if (typeof newEmail !== "string" || typeof currentPassword !== "string" || !currentPassword) {
       return res.status(400).json({
         success: false,
         message: "A confirmação da senha atual é obrigatória para autorizar a alteração de e-mail.",
@@ -4016,8 +4095,8 @@ app.post("/api/admin/users", requireAdminWriteAuth, requireStepUpAuth, async (re
     if (!cleanEmail || !cleanEmail.includes('@') || !/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
       return res.status(400).json({ success: false, message: "Informe um e-mail e username validos." });
     }
-    if (typeof password !== 'string' || password.length < 8) {
-      return res.status(400).json({ success: false, message: "A senha deve possuir pelo menos 8 caracteres." });
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      return res.status(400).json({ success: false, message: "A senha deve possuir entre 8 e 128 caracteres." });
     }
     if (!['cadet', 'support', 'admin'].includes(role)) {
       return res.status(400).json({ success: false, message: "Papel invalido." });
@@ -4735,14 +4814,27 @@ function getMaintenanceConfig(): MaintenanceConfig {
     const repo = getSystemIntegrationRepo();
     const row = repo?.get("maintenance_config");
     if (row?.encryptedPayload) {
-      const parsed = JSON.parse(row.encryptedPayload);
-      return {
-        global: Boolean(parsed.global),
-        message: typeof parsed.message === 'string' ? parsed.message : '',
-        pages: typeof parsed.pages === 'object' && parsed.pages !== null ? parsed.pages : {},
-        updatedAt: parsed.updatedAt || new Date().toISOString(),
-        updatedBy: parsed.updatedBy || undefined,
-      };
+      let parsed: any = null;
+      let shouldUpgrade = false;
+      try {
+        const stored = decryptStoredJson<MaintenanceConfig>(row.encryptedPayload, "maintenance_config");
+        parsed = stored.value;
+        shouldUpgrade = stored.legacy;
+      } catch {
+        // Fallback para registros legados em texto claro quando a chave ainda não estava definida
+        parsed = JSON.parse(row.encryptedPayload);
+      }
+      if (parsed && typeof parsed === 'object') {
+        const normalized: MaintenanceConfig = {
+          global: Boolean(parsed.global),
+          message: typeof parsed.message === 'string' ? parsed.message : '',
+          pages: typeof parsed.pages === 'object' && parsed.pages !== null ? parsed.pages : {},
+          updatedAt: parsed.updatedAt || new Date().toISOString(),
+          updatedBy: parsed.updatedBy || undefined,
+        };
+        if (shouldUpgrade) saveMaintenanceConfig(normalized);
+        return normalized;
+      }
     }
   } catch (err) {
     console.warn("Falha ao ler manutenção do banco:", err);
@@ -4759,7 +4851,13 @@ function saveMaintenanceConfig(config: MaintenanceConfig): void {
   try {
     const repo = getSystemIntegrationRepo();
     if (repo) {
-      repo.set("maintenance_config", JSON.stringify(config));
+      let payload: string;
+      try {
+        payload = encryptStoredJson(config, "maintenance_config");
+      } catch {
+        payload = JSON.stringify(config);
+      }
+      repo.set("maintenance_config", payload);
     }
   } catch (err) {
     console.error("Falha ao salvar configuração de manutenção no banco:", err);
@@ -5021,13 +5119,13 @@ app.patch("/api/user/profile", requireUserAuth, (req: Request, res: Response) =>
       }
     }
 
-    // Atualiza dados cadastrais do perfil
+    // Atualiza dados cadastrais do perfil com limites estritos de tamanho
     const updatedProfile = profileRepoInstance.createOrUpdate({
       userId: user.id,
-      fullName: typeof fullName === "string" ? fullName.trim() : (profileRepoInstance.findByUserId(user.id)?.fullName || user.username),
-      phone: typeof phone === "string" ? phone.trim() : undefined,
-      targetExam: typeof targetExam === "string" ? targetExam.trim() : undefined,
-      bio: typeof bio === "string" ? bio.trim() : undefined,
+      fullName: typeof fullName === "string" ? fullName.trim().slice(0, 120) : (profileRepoInstance.findByUserId(user.id)?.fullName || user.username),
+      phone: typeof phone === "string" ? phone.trim().slice(0, 30) : undefined,
+      targetExam: typeof targetExam === "string" ? targetExam.trim().slice(0, 120) : undefined,
+      bio: typeof bio === "string" ? bio.trim().slice(0, 1000) : undefined,
     });
 
     const refreshedUser = userRepoInstance.findById(user.id)!;
@@ -5233,6 +5331,7 @@ app.get("/api/privacy/export", requireUserAuth, (req: Request, res: Response) =>
     const consents = consentRepoInstance.findLatestForUser(user.id);
     const privacyRequests = privacyRequestRepoInstance.findByUserId(user.id);
     const studySessions = studySessionRepoInstance.listForUser(user.id, 1000);
+    const diaryEntries = new DiaryRepository(rawDb).listAllForUser(user.id, 1000);
 
     const exportData = {
       exportMetadata: {
@@ -5281,6 +5380,14 @@ app.get("/api/privacy/export", requireUserAuth, (req: Request, res: Response) =>
           notes: s.notes,
         })),
       },
+      diaryEntries: diaryEntries.map((d) => ({
+        entryDate: d.entryDate,
+        title: d.title,
+        content: d.content,
+        checklist: d.checklist,
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt,
+      })),
     };
 
     logSecurityEvent(req, {
@@ -5294,8 +5401,9 @@ app.get("/api/privacy/export", requireUserAuth, (req: Request, res: Response) =>
       status: 'SUCCESS',
     });
 
+    const safeExportUser = String(user.username || 'titular').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64);
     res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', `attachment; filename="dados-pessoais-cfo-${user.username}.json"`);
+    res.setHeader('Content-Disposition', `attachment; filename="dados-pessoais-cfo-${safeExportUser}.json"`);
     res.setHeader('Cache-Control', 'no-store');
     return res.json({ success: true, ...exportData, export: exportData });
   } catch (err: any) {
@@ -5475,13 +5583,17 @@ app.get("/api/calendar/status", async (_req: Request, res: Response) => {
     }
 
     const now = Date.now();
-    const isExpired = session.expiry_date !== undefined ? now >= session.expiry_date : false;
+    const isExpired = session.expiry_date === undefined || now >= session.expiry_date - 300000;
     const canRefresh = !!(session.refresh_token && GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
 
-    // Se estiver expirado mas puder renovar, tenta renovação prévia
+    // Se estiver expirado ou próximo de expirar (5 min) e puder renovar, tenta renovação prévia
     let activeToken = session.access_token;
-    if (isExpired) {
-      activeToken = canRefresh ? (await getValidCalendarAccessToken()) || "" : "";
+    if (!activeToken || isExpired) {
+      if (canRefresh) {
+        activeToken = (await getValidCalendarAccessToken()) || "";
+      } else if (isExpired && session.expiry_date !== undefined && now >= session.expiry_date) {
+        activeToken = "";
+      }
     }
 
     let isConnected = !!activeToken;
@@ -5492,12 +5604,28 @@ app.get("/api/calendar/status", async (_req: Request, res: Response) => {
     let apiErrorMessage: string | null = null;
     let enableUrl: string | null = null;
 
+    const probeCalendarApi = async (tokenToProbe: string) =>
+      fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=1", {
+        headers: { Authorization: `Bearer ${tokenToProbe}` },
+        signal: AbortSignal.timeout(3500),
+      });
+
     if (isConnected && activeToken) {
       try {
-        const testResp = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=1", {
-          headers: { Authorization: `Bearer ${activeToken}` },
-          signal: AbortSignal.timeout(3500),
-        });
+        let testResp = await probeCalendarApi(activeToken);
+        if (testResp.status === 401 && canRefresh) {
+          // Access token rejeitado antecipadamente pelo Google: força renovação via refresh_token antes de desconectar
+          const latestSession = readCalendarSession();
+          if (latestSession?.refresh_token) {
+            latestSession.expiry_date = 0;
+            saveCalendarSession(latestSession);
+            const refreshedToken = await getValidCalendarAccessToken();
+            if (refreshedToken) {
+              activeToken = refreshedToken;
+              testResp = await probeCalendarApi(refreshedToken);
+            }
+          }
+        }
         if (testResp.ok) {
           apiOperational = true;
         } else {
@@ -5545,6 +5673,10 @@ app.get('/api/calendar/auth-url', requireAdminWriteAuth, (req: Request, res: Res
   const origin = extractOrigin(String(req.query.origin || APP_URL));
   if (!origin || !normalizedAllowedOrigins.has(origin)) return res.status(403).json({ error: 'INVALID_ORIGIN' });
   for (const [key, value] of calendarOAuthStates) if (value.expiresAt < Date.now()) calendarOAuthStates.delete(key);
+  if (calendarOAuthStates.size >= 200) {
+    const oldestKey = calendarOAuthStates.keys().next().value;
+    if (oldestKey) calendarOAuthStates.delete(oldestKey);
+  }
   const state = crypto.randomBytes(32).toString('hex');
   const sessionToken = requestSessionToken(req) || '';
   if (!sessionToken) return res.status(401).json({ error: 'UNAUTHORIZED' });
@@ -5597,26 +5729,29 @@ app.get('/api/auth/google/callback', async (req: Request, res: Response) => {
 // 4. Save client token on backend (backup store com whitelist)
 app.post("/api/calendar/save-token", requireAdminWriteAuth, async (req: Request, res: Response) => {
   try {
-    const { token, expiresIn = 3600, email, name } = req.body;
-    if (!token) {
+    const { token, expiresIn = 3600, email, name } = req.body || {};
+    if (typeof token !== "string" || !token.trim()) {
       return res.status(400).json({ error: "Token não fornecido" });
     }
 
-    // 🔒 Blindagem de Segurança (Whitelist)
-    if (email && ALLOWED_EMAILS.length > 0 && !ALLOWED_EMAILS.includes(email.toLowerCase())) {
+    const existing = readCalendarSession();
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : (existing?.email || "").trim().toLowerCase();
+
+    // 🔒 Blindagem de Segurança (Whitelist obrigatória quando ALLOWED_EMAILS está configurado)
+    if (ALLOWED_EMAILS.length > 0 && (!cleanEmail || !ALLOWED_EMAILS.includes(cleanEmail))) {
       return res.status(403).json({
         error: "UNAUTHORIZED_EMAIL",
-        message: `O e-mail ${email} não possui autorização de acesso a este cronograma.`,
+        message: "O e-mail informado não possui autorização de acesso a este cronograma.",
       });
     }
 
-    const existing = readCalendarSession();
+    const safeExpiresIn = Math.min(86400, Math.max(60, Number(expiresIn) || 3600));
     const session: CalendarSession = {
-      access_token: token,
+      access_token: token.trim(),
       refresh_token: existing?.refresh_token,
-      expiry_date: Date.now() + expiresIn * 1000,
-      email: email || existing?.email,
-      name: name || existing?.name,
+      expiry_date: Date.now() + safeExpiresIn * 1000,
+      email: cleanEmail || existing?.email,
+      name: typeof name === "string" ? name.trim().slice(0, 120) : existing?.name,
       updatedAt: new Date().toISOString(),
     };
 
@@ -5644,9 +5779,12 @@ app.post("/api/calendar/verify-token", requireAdminAuth, calendarLimiter, async 
       return res.status(400).json({ valid: false, error: "Token não disponível" });
     }
 
-    const verifyResp = await fetch(
-      `https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${encodeURIComponent(token)}`
-    );
+    const verifyResp = await fetch("https://oauth2.googleapis.com/tokeninfo", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ access_token: token }),
+      signal: AbortSignal.timeout(10_000),
+    });
 
     if (!verifyResp.ok) {
       return res.json({
@@ -7328,6 +7466,38 @@ app.delete("/api/notion/estudo/:pageId", async (req: Request, res: Response) => 
 // 💾 SISTEMA PROFISSIONAL DE BACKUP E SINCRONIZAÇÃO RESILIENTE
 // ============================================================================
 
+const EXTENSION_TOKEN_STORAGE_KEY = 'cfo_extension_token_v1';
+
+function readStoredExtensionToken(userId: string): { token: string; expiresAt: number } | null {
+  const raw = userStateRepoInstance.getValue(userId, EXTENSION_TOKEN_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const context = `extension_token:${userId}`;
+    const decrypted = decryptStoredJson<{ token?: string; expiresAt?: number }>(raw, context);
+    const parsed = decrypted.value;
+    if (parsed && typeof parsed.token === 'string' && parsed.token.length >= 32) {
+      const normalized = { token: parsed.token, expiresAt: Number(parsed.expiresAt) || 0 };
+      if (decrypted.legacy) {
+        saveStoredExtensionToken(userId, normalized);
+      }
+      return normalized;
+    }
+  } catch {
+    // Corrupted or incompatible encrypted extension token; will issue a fresh token
+  }
+  return null;
+}
+
+function saveStoredExtensionToken(userId: string, tokenData: { token: string; expiresAt: number }): void {
+  let storedValue: string;
+  try {
+    storedValue = encryptStoredJson(tokenData, `extension_token:${userId}`);
+  } catch {
+    storedValue = JSON.stringify(tokenData);
+  }
+  userStateRepoInstance.upsertValue(userId, EXTENSION_TOKEN_STORAGE_KEY, storedValue);
+}
+
 // 1. Sincronização de Progresso do Usuário (Backup em Nuvem Privada do Aluno/Cadete)
 app.get("/api/user/state", requireUserAuth, (req: Request, res: Response) => {
   try {
@@ -7336,7 +7506,7 @@ app.get("/api/user/state", requireUserAuth, (req: Request, res: Response) => {
     const saved = userStateRepoInstance.get(userId);
     const filteredState: Record<string, string> = {};
     for (const [k, v] of Object.entries(saved?.payload || {})) {
-      if (k === MILLION_ACTIVE_KEY || k === MILLION_HISTORY_KEY) continue;
+      if (k === MILLION_ACTIVE_KEY || k === MILLION_HISTORY_KEY || k === EXTENSION_TOKEN_STORAGE_KEY) continue;
       filteredState[k] = v;
     }
     return res.json({ success: true, state: filteredState, updatedAt: saved?.updatedAt || null });
@@ -7354,7 +7524,7 @@ app.put("/api/user/state", requireUserAuth, (req: Request, res: Response) => {
     const sanitized: Record<string, string> = {};
     for (const [key, value] of Object.entries(state)) {
       if (!/^(cfo_[a-zA-Z0-9_.-]+|.*anki_[a-zA-Z0-9_.-]+)$/.test(key)) continue;
-      if (key === TIMER_STATE_STORAGE_KEY || key === MILLION_ACTIVE_KEY || key === MILLION_HISTORY_KEY) continue;
+      if (key === TIMER_STATE_STORAGE_KEY || key === MILLION_ACTIVE_KEY || key === MILLION_HISTORY_KEY || key === EXTENSION_TOKEN_STORAGE_KEY) continue;
       if (typeof value !== 'string' || value.length > 2_000_000) return res.status(413).json({ error: 'STATE_VALUE_TOO_LARGE' });
       sanitized[key] = value;
     }
@@ -7362,11 +7532,13 @@ app.put("/api/user/state", requireUserAuth, (req: Request, res: Response) => {
       const timerState = userStateRepoInstance.getValue(userId, TIMER_STATE_STORAGE_KEY);
       const millionActiveState = userStateRepoInstance.getValue(userId, MILLION_ACTIVE_KEY);
       const millionHistoryState = userStateRepoInstance.getValue(userId, MILLION_HISTORY_KEY);
+      const extensionTokenState = userStateRepoInstance.getValue(userId, EXTENSION_TOKEN_STORAGE_KEY);
       return userStateRepoInstance.upsert(userId, {
         ...sanitized,
         ...(timerState ? { [TIMER_STATE_STORAGE_KEY]: timerState } : {}),
         ...(millionActiveState ? { [MILLION_ACTIVE_KEY]: millionActiveState } : {}),
         ...(millionHistoryState ? { [MILLION_HISTORY_KEY]: millionHistoryState } : {}),
+        ...(extensionTokenState ? { [EXTENSION_TOKEN_STORAGE_KEY]: extensionTokenState } : {}),
       });
     });
     logAuditEvent({ action: 'USER_STATE_SYNC', actor: (req as any).user.username || userId, resource: 'user_state_snapshots', status: 'SUCCESS', ip: getClientIp(req), details: { userId, keys: Object.keys(sanitized).length } });
@@ -7385,7 +7557,7 @@ app.patch("/api/user/state", requireUserAuth, (req: Request, res: Response) => {
     const sanitized: Record<string, string> = {};
     for (const [key, value] of Object.entries(state)) {
       if (!/^(cfo_[a-zA-Z0-9_.-]+|.*anki_[a-zA-Z0-9_.-]+)$/.test(key)) continue;
-      if (key === TIMER_STATE_STORAGE_KEY || key === MILLION_ACTIVE_KEY || key === MILLION_HISTORY_KEY) continue;
+      if (key === TIMER_STATE_STORAGE_KEY || key === MILLION_ACTIVE_KEY || key === MILLION_HISTORY_KEY || key === EXTENSION_TOKEN_STORAGE_KEY) continue;
       if (typeof value !== 'string' || value.length > 2_000_000) return res.status(413).json({ error: 'STATE_VALUE_TOO_LARGE' });
       sanitized[key] = value;
     }
@@ -7510,24 +7682,17 @@ app.get("/api/user/extension-token", requireUserAuth, (req: Request, res: Respon
 
     const forceRegenerate = req.query.regenerate === 'true' || req.query.regenerate === '1';
 
-    // 1. Reutiliza token persistente ativo caso ainda seja válido
+    // 1. Reutiliza token persistente ativo caso ainda seja válido (armazenado criptografado em repouso)
     if (!forceRegenerate) {
-      const storedTokenRaw = userStateRepoInstance.getValue(userId, 'cfo_extension_token_v1');
-      if (storedTokenRaw) {
-        try {
-          const parsed = JSON.parse(storedTokenRaw);
-          if (parsed && typeof parsed.token === 'string' && parsed.token.length >= 32) {
-            const validation = sessionRepoInstance.validateSession(parsed.token);
-            if (validation.valid) {
-              return res.json({
-                success: true,
-                token: parsed.token,
-                expiresAt: Number(parsed.expiresAt) || (validation.session ? Date.parse(validation.session.expiresAt) : Date.now() + 90 * 86400000),
-              });
-            }
-          }
-        } catch {
-          // Token salvo corrompido, emite novo abaixo
+      const parsed = readStoredExtensionToken(userId);
+      if (parsed) {
+        const validation = sessionRepoInstance.validateSession(parsed.token);
+        if (validation.valid) {
+          return res.json({
+            success: true,
+            token: parsed.token,
+            expiresAt: parsed.expiresAt || (validation.session ? Date.parse(validation.session.expiresAt) : Date.now() + 90 * 86400000),
+          });
         }
       }
     }
@@ -7548,12 +7713,7 @@ app.get("/api/user/extension-token", requireUserAuth, (req: Request, res: Respon
       expiresAt: Date.parse(created.session.expiresAt),
     };
 
-    const currentSaved = userStateRepoInstance.get(userId);
-    const updatedPayload = {
-      ...(currentSaved?.payload || {}),
-      cfo_extension_token_v1: JSON.stringify(tokenData),
-    };
-    userStateRepoInstance.upsert(userId, updatedPayload);
+    saveStoredExtensionToken(userId, tokenData);
 
     return res.json({
       success: true,
@@ -7591,12 +7751,7 @@ app.post("/api/user/extension-token/regenerate", requireUserAuth, (req: Request,
       expiresAt: Date.parse(created.session.expiresAt),
     };
 
-    const currentSaved = userStateRepoInstance.get(userId);
-    const updatedPayload = {
-      ...(currentSaved?.payload || {}),
-      cfo_extension_token_v1: JSON.stringify(tokenData),
-    };
-    userStateRepoInstance.upsert(userId, updatedPayload);
+    saveStoredExtensionToken(userId, tokenData);
 
     return res.json({
       success: true,
@@ -7649,7 +7804,7 @@ app.post("/api/user/sync-backup", requireUserAuth, (req: Request, res: Response)
     // keyed by the authenticated user id. Do not derive ownership from username.
     const userId = String(user.userId || '');
     if (!userId) return res.status(401).json({ error: 'UNAUTHORIZED' });
-    const savedAt = userStateRepoInstance.upsert(userId, { cfo_legacy_snapshot: JSON.stringify(snapshot) });
+    const savedAt = userStateRepoInstance.mergeUpsert(userId, { cfo_legacy_snapshot: JSON.stringify(snapshot) });
     return res.json({ success: true, message: "Progresso sincronizado no banco de dados.", savedAt });
   } catch (err: any) {
     console.error("[User Backup] Falha ao salvar backup do usuário:", err);
@@ -8381,9 +8536,9 @@ app.get('/api/student/analytics', requireUserAuth, (req: Request, res: Response)
     const user = (req as any).user;
     const days = Math.min(90, Math.max(7, Number(req.query.days) || 30));
     const since = new Date(Date.now() - days * 86400000).toISOString();
-    const totals = rawDb.prepare('SELECT COUNT(*) AS attempts, COALESCE(SUM(is_correct), 0) AS correct, AVG(response_seconds) AS average_response_seconds FROM student_question_attempts WHERE user_id = ? AND created_at >= ?').get(user.userId, since) as any;
-    const daily = rawDb.prepare("SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS attempts, COALESCE(SUM(is_correct), 0) AS correct FROM student_question_attempts WHERE user_id = ? AND created_at >= ? GROUP BY day ORDER BY day ASC").all(user.userId, since) as any[];
-    const weakTopics = rawDb.prepare("SELECT discipline, topic, subtopic, COUNT(*) AS attempts, COALESCE(SUM(is_correct), 0) AS correct FROM student_question_attempts WHERE user_id = ? AND created_at >= ? GROUP BY discipline, topic, subtopic ORDER BY (CAST(correct AS REAL) / COUNT(*)) ASC, attempts DESC LIMIT 10").all(user.userId, since) as any[];
+    const totals = rawDb.prepare('SELECT COUNT(*) AS attempts, COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS correct, AVG(response_seconds) AS average_response_seconds FROM student_question_attempts WHERE user_id = ? AND created_at >= ?').get(user.userId, since) as any;
+    const daily = rawDb.prepare("SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS attempts, COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS correct FROM student_question_attempts WHERE user_id = ? AND created_at >= ? GROUP BY day ORDER BY day ASC").all(user.userId, since) as any[];
+    const weakTopics = rawDb.prepare("SELECT discipline, topic, subtopic, COUNT(*) AS attempts, COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS correct FROM student_question_attempts WHERE user_id = ? AND created_at >= ? GROUP BY discipline, topic, subtopic ORDER BY (CAST(COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS REAL) / COUNT(*)) ASC, attempts DESC LIMIT 10").all(user.userId, since) as any[];
     const simulations = rawDb.prepare("SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0) AS completed FROM student_simulations WHERE user_id = ? AND created_at >= ?").get(user.userId, since) as any;
     return res.json({ success: true, periodDays: days, summary: { attempts: Number(totals?.attempts || 0), correct: Number(totals?.correct || 0), accuracyPercent: totals?.attempts ? Math.round((Number(totals.correct) / Number(totals.attempts)) * 100) : 0, averageResponseSeconds: totals?.average_response_seconds == null ? null : Math.round(Number(totals.average_response_seconds)), simulationsCreated: Number(simulations?.total || 0), simulationsCompleted: Number(simulations?.completed || 0) }, daily: daily.map((row) => ({ day: row.day, attempts: Number(row.attempts), correct: Number(row.correct), accuracyPercent: row.attempts ? Math.round((Number(row.correct) / Number(row.attempts)) * 100) : 0 })), weakTopics: weakTopics.map((row) => ({ discipline: row.discipline, topic: row.topic, subtopic: row.subtopic, attempts: Number(row.attempts), correct: Number(row.correct), accuracyPercent: row.attempts ? Math.round((Number(row.correct) / Number(row.attempts)) * 100) : 0 })) });
   } catch {
@@ -9707,14 +9862,27 @@ app.get("/api/exams/assets/:assetId", requireUserAuth, (req: Request, res: Respo
       return res.status(404).json({ error: "ASSET_NOT_FOUND", message: "Asset de imagem não encontrado." });
     }
 
-    if (!fs.existsSync(asset.filePath)) {
+    const allowedDataRoot = path.resolve(process.cwd(), 'data');
+    const resolvedAssetPath = path.resolve(asset.filePath);
+    if (!resolvedAssetPath.startsWith(allowedDataRoot + path.sep)) {
+      return res.status(404).json({ error: "ASSET_NOT_FOUND", message: "Asset de imagem não encontrado." });
+    }
+    if (!fs.existsSync(resolvedAssetPath)) {
       return res.status(404).json({ error: "FILE_MISSING", message: "Arquivo físico de imagem ausente no disco." });
     }
 
-    res.setHeader('Content-Type', `image/${asset.format || 'webp'}`);
+    const safeImageFormats: Record<string, string> = {
+      webp: 'image/webp',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+    };
+    const contentType = safeImageFormats[String(asset.format || 'webp').toLowerCase()] || 'image/webp';
+    res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=86400');
-    return res.sendFile(path.resolve(asset.filePath));
+    return res.sendFile(resolvedAssetPath);
   } catch (err: any) {
     logInternalError("Asset Serve Error", err);
     return res.status(500).json({ error: "ASSET_SERVE_ERROR", message: "Falha ao carregar imagem da questão." });
@@ -9734,47 +9902,45 @@ app.get("/api/exams/assets/file/:filename", requireUserAuth, (req: Request, res:
     if (matchingAssets.length === 0) {
       return res.status(404).json({ error: "IMAGE_NOT_FOUND", message: "Imagem nao encontrada no banco de provas." });
     }
-    const hasAccess = matchingAssets.some((asset) => {
+    const authorizedAssets = matchingAssets.filter((asset) => {
       const question = examQuestionRepoInstance.findById(asset.questionId);
       const paper = question ? examPaperRepoInstance.findById(question.examId) : null;
       return Boolean(paper && (paper.userId === user.userId || user.role === 'admin'));
     });
-    if (!hasAccess) {
+    if (authorizedAssets.length === 0) {
       return res.status(404).json({ error: "IMAGE_NOT_FOUND", message: "Imagem nao encontrada no banco de provas." });
     }
 
-    // Busca nas pastas permitidas
+    // Resolve diretamente a partir dos assets autorizados do próprio usuário (evita IDOR por colisão de filename)
     const allowedDirs = [
       path.resolve(process.cwd(), 'data', 'exam_crops'),
       path.resolve(process.cwd(), 'data', 'test_fixtures', 'crops'),
     ];
+    const isInsideAllowedDirs = (candidatePath: string) =>
+      allowedDirs.some((dir) => candidatePath.startsWith(dir + path.sep));
 
     let foundPath: string | null = null;
-    for (const baseDir of allowedDirs) {
-      if (!fs.existsSync(baseDir)) continue;
-      // Procura recursivamente ou direto
-      const candidate = path.join(baseDir, safeName);
-      if (fs.existsSync(candidate)) {
-        foundPath = candidate;
+    for (const asset of authorizedAssets) {
+      if (!asset.filePath) continue;
+      const resolved = path.resolve(asset.filePath);
+      if (isInsideAllowedDirs(resolved) && fs.existsSync(resolved)) {
+        foundPath = resolved;
         break;
       }
-      // Subdiretórios
-      const subdirs = fs.readdirSync(baseDir, { withFileTypes: true }).filter(d => d.isDirectory());
-      for (const sub of subdirs) {
-        const subCand = path.join(baseDir, sub.name, safeName);
-        if (fs.existsSync(subCand)) {
-          foundPath = subCand;
-          break;
-        }
-      }
-      if (foundPath) break;
     }
 
     if (!foundPath) {
       return res.status(404).json({ error: "IMAGE_NOT_FOUND", message: "Imagem não encontrada no servidor." });
     }
 
-    res.setHeader('Content-Type', 'image/webp');
+    const ext = path.extname(foundPath).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.webp': 'image/webp',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+    };
+    res.setHeader('Content-Type', mimeByExt[ext] || 'image/webp');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=86400');
     return res.sendFile(foundPath);
@@ -9831,12 +9997,21 @@ app.get("/api/exams/:id/pages/:pageNumber/preview/image", requireUserAuth, async
       return res.status(400).json({ error: "INVALID_PAGE" });
     }
     const renderResult = await examServiceInstance.renderFullPageForReview(req.params.id, pageNum);
-    if (!renderResult.success || !renderResult.imagePath || !fs.existsSync(renderResult.imagePath)) {
+    const allowedCropsRoot = path.resolve(process.cwd(), 'data', 'exam_crops');
+    const resolvedPreviewPath = renderResult.imagePath ? path.resolve(renderResult.imagePath) : '';
+    if (
+      !renderResult.success ||
+      !resolvedPreviewPath ||
+      !resolvedPreviewPath.startsWith(allowedCropsRoot + path.sep) ||
+      !fs.existsSync(resolvedPreviewPath)
+    ) {
       return res.status(404).json({ error: "PAGE_PREVIEW_NOT_FOUND" });
     }
-    res.setHeader('Content-Type', 'image/png');
+    const ext = path.extname(resolvedPreviewPath).toLowerCase();
+    res.setHeader('Content-Type', ext === '.webp' ? 'image/webp' : 'image/png');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=300');
-    return res.sendFile(path.resolve(renderResult.imagePath));
+    return res.sendFile(resolvedPreviewPath);
   } catch {
     return res.status(500).json({ error: "PAGE_PREVIEW_FAILED" });
   }
@@ -9934,6 +10109,50 @@ app.put("/api/exams/questions/:questionId/crop", requireUserAuth, async (req: Re
       error: "CROP_FAILED",
       message: "Falha ao aplicar recorte manual.",
     });
+  }
+});
+
+// 12b. Atualização de Status de Revisão da Questão: PATCH /api/exams/questions/:questionId/status
+app.patch("/api/exams/questions/:questionId/status", requireAdminWriteAuth, (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    const { questionId } = req.params;
+    const rawStatus = typeof req.body?.status === "string" ? req.body.status.trim().toUpperCase() : "";
+    const normalizedStatus = rawStatus === "READY" ? "APPROVED" : rawStatus;
+
+    if (normalizedStatus !== "PENDING" && normalizedStatus !== "APPROVED" && normalizedStatus !== "REJECTED") {
+      return res.status(400).json({
+        error: "INVALID_STATUS",
+        message: "Status inválido. Valores permitidos: PENDING, APPROVED, REJECTED.",
+      });
+    }
+
+    const question = examQuestionRepoInstance.findById(questionId);
+    if (!question) {
+      return res.status(404).json({ error: "QUESTION_NOT_FOUND", message: "Questão não encontrada." });
+    }
+
+    const paper = examPaperRepoInstance.findById(question.examId);
+    if (!paper) {
+      return res.status(404).json({ error: "QUESTION_NOT_FOUND", message: "Questão não encontrada." });
+    }
+
+    const updated = examQuestionRepoInstance.setReviewStatus(questionId, normalizedStatus);
+    logSecurityEvent(req, {
+      action: "QUESTION_REVIEW_STATUS_UPDATED",
+      actor: user?.username || user?.userId || "admin",
+      actorUserId: user?.userId,
+      resource: "exam_questions",
+      status: "SUCCESS",
+      targetType: "exam_question",
+      targetId: questionId,
+      details: { reviewStatus: normalizedStatus },
+    });
+
+    return res.json({ success: true, question: updated });
+  } catch (err: any) {
+    logInternalError("Question Status Update Error", err);
+    return res.status(500).json({ error: "STATUS_UPDATE_FAILED", message: "Falha ao atualizar status da questão." });
   }
 });
 

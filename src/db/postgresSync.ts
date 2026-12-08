@@ -23,11 +23,21 @@ let ready = false;
 let fatalError = null;
 let ioPort;
 
-const normalize = (sql) => sql
-  .replace(/\\bBEGIN IMMEDIATE TRANSACTION\\b/gi, 'BEGIN')
-  .replace(/\\bPRAGMA\\s+[^;]+;?/gi, '')
-  .replace(/\\s+COLLATE\\s+NOCASE/gi, '')
-  .replace(/\\bINSERT\\s+OR\\s+IGNORE\\s+INTO\\b/gi, 'INSERT INTO');
+const normalize = (sql) => {
+  const hasInsertOrIgnore = /\\bINSERT\\s+OR\\s+IGNORE\\s+INTO\\b/i.test(sql);
+  let normalized = sql
+    .replace(/\\bBEGIN IMMEDIATE TRANSACTION\\b/gi, 'BEGIN')
+    .replace(/\\bPRAGMA\\s+[^;]+;?/gi, '')
+    .replace(/\\s+COLLATE\\s+NOCASE/gi, '')
+    .replace(/\\bINSERT\\s+OR\\s+IGNORE\\s+INTO\\b/gi, 'INSERT INTO');
+  if (hasInsertOrIgnore && !/\\bON\\s+CONFLICT\\b/i.test(normalized)) {
+    const trimmed = normalized.trimEnd();
+    normalized = trimmed.endsWith(';')
+      ? trimmed.slice(0, -1).trimEnd() + ' ON CONFLICT DO NOTHING;'
+      : trimmed + ' ON CONFLICT DO NOTHING';
+  }
+  return normalized;
+};
 
 // Inicialização com teste de conectividade e circuit breaker
 (async () => {
@@ -102,9 +112,17 @@ async function handleInternal(message) {
       if (!txClient) {
         txClient = await pool.connect();
       }
-      const result = await txClient.query({ text: sql, values: message.params || [] });
-      const last = Array.isArray(result) ? result[result.length - 1] : result;
-      return done(message, { rows: last.rows || [], rowCount: last.rowCount || 0, command: last.command });
+      try {
+        const result = await txClient.query({ text: sql, values: message.params || [] });
+        const last = Array.isArray(result) ? result[result.length - 1] : result;
+        return done(message, { rows: last.rows || [], rowCount: last.rowCount || 0, command: last.command });
+      } catch (err) {
+        if (txClient) {
+          try { txClient.release(); } catch {}
+          txClient = null;
+        }
+        throw err;
+      }
     }
 
     if (isCommit || isRollback) {

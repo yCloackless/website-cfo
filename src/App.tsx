@@ -489,6 +489,18 @@ export default function App() {
     localStorage.removeItem('cfo_terminal_role');
     localStorage.removeItem('cfo_can_access_notion');
     localStorage.removeItem('cfo_can_access_ifrj');
+    localStorage.removeItem('cfo_calendar_status');
+    clearPersistentStateCache();
+    setIsPersistentStateReady(false);
+    setBackendCalendar({
+      connected: false,
+      permanent: false,
+      email: null,
+      name: null,
+      apiOperational: null,
+      apiErrorMessage: null,
+      enableUrl: null,
+    });
     setUserProfile(null);
     setMonthlySessionDays({});
     setGamification(null);
@@ -640,8 +652,10 @@ export default function App() {
     enableUrl?: string | null;
   }>(() => {
     try {
-      const saved = localStorage.getItem('cfo_calendar_status');
-      if (saved) return JSON.parse(saved);
+      if (localStorage.getItem('cfo_terminal_role') === 'admin') {
+        const saved = localStorage.getItem('cfo_calendar_status');
+        if (saved) return JSON.parse(saved);
+      }
     } catch (_) {}
     return {
       connected: false,
@@ -655,7 +669,32 @@ export default function App() {
   });
 
   const refreshCalendarStatus = useCallback(async () => {
+    if (!isCurrentAdmin) {
+      const emptyStatus = {
+        connected: false,
+        permanent: false,
+        email: null,
+        name: null,
+        apiOperational: null,
+        apiErrorMessage: null,
+        enableUrl: null,
+      };
+      setBackendCalendar(emptyStatus);
+      return emptyStatus;
+    }
     const status = await getBackendCalendarStatus();
+    if (status.statusCheckFailed) {
+      // Não sobrescreve sessão permanente em cache local por falha transitória de rede/cold start
+      try {
+        const saved = localStorage.getItem('cfo_calendar_status');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.connected && parsed?.permanent) {
+            return { ...status, ...parsed };
+          }
+        }
+      } catch (_) {}
+    }
     const newStatus = {
       connected: status.connected,
       permanent: status.permanent,
@@ -670,7 +709,7 @@ export default function App() {
       localStorage.setItem('cfo_calendar_status', JSON.stringify(newStatus));
     } catch (_) {}
     return status;
-  }, []);
+  }, [isCurrentAdmin]);
 
 
 
@@ -1288,7 +1327,7 @@ export default function App() {
     const token = await getStoredOrFreshToken();
     let calendarResult: any = null;
 
-    if (token || backendCalendar.connected) {
+    if (token || (isCurrentAdmin && backendCalendar.connected)) {
       try {
         calendarResult = await syncStudySessionAndRevisions(
           token,
@@ -1394,7 +1433,7 @@ export default function App() {
 
     if (data.completed && data.syncWithCalendar) {
       const token = await getStoredOrFreshToken();
-      if (token || backendCalendar.connected) {
+      if (token || (isCurrentAdmin && backendCalendar.connected)) {
         try {
           calendarResult = await syncStudySessionAndRevisions(
             token,
@@ -1528,7 +1567,7 @@ export default function App() {
       }
 
       const token = await getStoredOrFreshToken();
-      if (!token && !backendCalendar.connected) {
+      if (!token && !(isCurrentAdmin && backendCalendar.connected)) {
         return {
           calendarDeletedCount: 0,
           calendarAttempted: false,
@@ -1570,7 +1609,7 @@ export default function App() {
         };
       }
     },
-    [backendCalendar.connected, getStoredOrFreshToken, refreshCalendarStatus, subjects]
+    [backendCalendar.connected, getStoredOrFreshToken, isCurrentAdmin, refreshCalendarStatus, subjects]
   );
 
   // Clear a single cell entry (subject + day) completely
@@ -2032,7 +2071,7 @@ export default function App() {
   // Sync individual revision to calendar
   const handleSyncRevisionToCalendar = async (revision: SmartRevisionItem) => {
     const token = await getStoredOrFreshToken();
-    if (!token && !backendCalendar.connected) {
+    if (!token && !(isCurrentAdmin && backendCalendar.connected)) {
       showToast('Conecte sua conta do Google Agenda no topo primeiro.', 'error');
       return;
     }
@@ -2261,7 +2300,7 @@ export default function App() {
   }
 
   // Flag global consolidada de conexão do Google Calendar (persistente backend ou Firebase)
-  const isCalendarLinked = Boolean(backendCalendar.connected || (user && accessToken));
+  const isCalendarLinked = Boolean((isCurrentAdmin && backendCalendar.connected) || (user && accessToken));
   const isNotionShell = activeTab === 'calendar';
   const useNotionShell = isNotionShell || appearance === 'notion';
 

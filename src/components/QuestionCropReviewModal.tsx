@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { apiFetch } from '../services/apiFetch';
 import {
   X,
   Crop,
@@ -45,10 +46,6 @@ interface QuestionCropReviewModalProps {
   showToast?: (message: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
-function getAuthToken(): string | null {
-  return localStorage.getItem('cfo_terminal_session') || localStorage.getItem('cfo_terminal_token') || null;
-}
-
 export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = ({
   isOpen,
   onClose,
@@ -70,6 +67,7 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
   // [x0, y0, x1, y1]
   const [bbox, setBbox] = useState<[number, number, number, number]>([5, 10, 95, 30]);
   const [initialBbox, setInitialBbox] = useState<[number, number, number, number]>([5, 10, 95, 30]);
+  const [segmentId, setSegmentId] = useState<string | undefined>(undefined);
   const [columnLayout, setColumnLayout] = useState<'single' | 'left' | 'right'>('single');
 
   // Zoom da página completa
@@ -88,36 +86,51 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
     let isMounted = true;
     const loadSegments = async () => {
       try {
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-
-        const res = await fetch(`/api/exams/questions/${question.id}/segments`, { headers });
+        const res = await apiFetch(`/api/exams/questions/${question.id}/review`);
         if (res.ok) {
           const data = await res.json();
           if (isMounted && data.segments && data.segments.length > 0) {
             const firstSeg = data.segments[0];
-            const pNum = firstSeg.pageNumber || 1;
+            setSegmentId(typeof firstSeg.id === 'string' ? firstSeg.id : undefined);
+            const pNum = firstSeg.page || firstSeg.pageNumber || 1;
             setCurrentPage(pNum);
 
-            // Se o bbox veio em pontos absolutos (ex: 0 a 600) ou percentuais:
-            const rawBbox = firstSeg.bbox;
-            if (Array.isArray(rawBbox) && rawBbox.length === 4) {
-              if (rawBbox[2] <= 100 && rawBbox[3] <= 100) {
-                setBbox([rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]);
-                setInitialBbox([rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]);
-              } else {
-                // Estimativa padrão em % sobre página padrão A4 (~595 x 842 pt)
-                const norm: [number, number, number, number] = [
-                  Math.max(0, Math.min(100, (rawBbox[0] / 595) * 100)),
-                  Math.max(0, Math.min(100, (rawBbox[1] / 842) * 100)),
-                  Math.max(0, Math.min(100, (rawBbox[2] / 595) * 100)),
-                  Math.max(0, Math.min(100, (rawBbox[3] / 842) * 100)),
-                ];
-                setBbox(norm);
-                setInitialBbox(norm);
+            if (
+              typeof firstSeg.x === 'number' &&
+              typeof firstSeg.y === 'number' &&
+              typeof firstSeg.width === 'number' &&
+              typeof firstSeg.height === 'number'
+            ) {
+              const norm: [number, number, number, number] = [
+                Math.max(0, Math.min(100, (firstSeg.x / 595) * 100)),
+                Math.max(0, Math.min(100, (firstSeg.y / 842) * 100)),
+                Math.max(0, Math.min(100, ((firstSeg.x + firstSeg.width) / 595) * 100)),
+                Math.max(0, Math.min(100, ((firstSeg.y + firstSeg.height) / 842) * 100)),
+              ];
+              setBbox(norm);
+              setInitialBbox(norm);
+            } else {
+              // Se o bbox veio em pontos absolutos (ex: 0 a 600) ou percentuais:
+              const rawBbox = firstSeg.bbox;
+              if (Array.isArray(rawBbox) && rawBbox.length === 4) {
+                if (rawBbox[2] <= 100 && rawBbox[3] <= 100) {
+                  setBbox([rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]);
+                  setInitialBbox([rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]);
+                } else {
+                  // Estimativa padrão em % sobre página padrão A4 (~595 x 842 pt)
+                  const norm: [number, number, number, number] = [
+                    Math.max(0, Math.min(100, (rawBbox[0] / 595) * 100)),
+                    Math.max(0, Math.min(100, (rawBbox[1] / 842) * 100)),
+                    Math.max(0, Math.min(100, (rawBbox[2] / 595) * 100)),
+                    Math.max(0, Math.min(100, (rawBbox[3] / 842) * 100)),
+                  ];
+                  setBbox(norm);
+                  setInitialBbox(norm);
+                }
               }
             }
+          } else if (isMounted) {
+            setSegmentId(undefined);
           }
         }
       } catch (err) {
@@ -140,11 +153,7 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
     const fetchPageImage = async () => {
       setIsLoadingPage(true);
       try {
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-
-        const res = await fetch(`/api/exams/papers/${paperId}/pages/${currentPage}/render`, { headers });
+        const res = await apiFetch(`/api/exams/${paperId}/pages/${currentPage}/preview/image`);
         if (!res.ok) {
           throw new Error('Falha ao renderizar página');
         }
@@ -173,13 +182,24 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
     };
   }, [isOpen, paperId, currentPage]);
 
-  // Limpeza de ObjectURL ao fechar
+  // Limpeza de ObjectURL ao fechar ou desmontar
+  const pageImageUrlRef = useRef<string | null>(null);
+  pageImageUrlRef.current = pageImageUrl;
+
   useEffect(() => {
     if (!isOpen && pageImageUrl) {
       URL.revokeObjectURL(pageImageUrl);
       setPageImageUrl(null);
     }
-  }, [isOpen]);
+  }, [isOpen, pageImageUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (pageImageUrlRef.current) {
+        URL.revokeObjectURL(pageImageUrlRef.current);
+      }
+    };
+  }, []);
 
   // Presets de Coluna
   const applyColumnPreset = (col: 'single' | 'left' | 'right') => {
@@ -300,31 +320,18 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
 
     setIsSaving(true);
     try {
-      const token = getAuthToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-
       const payload = {
-        segments: [
-          {
-            page: currentPage,
-            pageNumber: currentPage,
-            bbox: [
-              Number(bbox[0].toFixed(2)),
-              Number(bbox[1].toFixed(2)),
-              Number(bbox[2].toFixed(2)),
-              Number(bbox[3].toFixed(2)),
-            ],
-            isPercent: true,
-            column: columnLayout === 'left' ? 1 : columnLayout === 'right' ? 2 : 1,
-            readingOrder: 1,
-          },
-        ],
+        segmentId,
+        page: currentPage,
+        x: Number(((bbox[0] / 100) * 595).toFixed(2)),
+        y: Number(((bbox[1] / 100) * 842).toFixed(2)),
+        width: Number((((bbox[2] - bbox[0]) / 100) * 595).toFixed(2)),
+        height: Number((((bbox[3] - bbox[1]) / 100) * 842).toFixed(2)),
       };
 
-      const res = await fetch(`/api/exams/questions/${question.id}/crop`, {
-        method: 'POST',
-        headers,
+      const res = await apiFetch(`/api/exams/questions/${question.id}/crop`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
@@ -349,14 +356,10 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
 
     setIsSaving(true);
     try {
-      const token = getAuthToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-
-      const res = await fetch(`/api/exams/questions/${question.id}/status`, {
+      const res = await apiFetch(`/api/exams/questions/${question.id}/status`, {
         method: 'PATCH',
-        headers,
-        body: JSON.stringify({ status: 'READY' }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'APPROVED' }),
       });
 
       if (!res.ok) throw new Error('Falha ao atualizar status');
@@ -393,12 +396,12 @@ export const QuestionCropReviewModal: React.FC<QuestionCropReviewModalProps> = (
                 </h3>
                 <span
                   className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${
-                    question.status === 'READY'
+                    question.status === 'READY' || question.status === 'APPROVED'
                       ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
                       : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
                   }`}
                 >
-                  {question.status === 'READY' ? 'Pronta' : 'Revisão Pendente'}
+                  {question.status === 'READY' || question.status === 'APPROVED' ? 'Pronta' : 'Revisão Pendente'}
                 </span>
               </div>
               <p className="text-xs text-slate-400">

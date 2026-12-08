@@ -41,6 +41,11 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
   const syncRevisionRef = useRef(0);
   const lastExtensionSyncAtRef = useRef(0);
   const latestExtensionTimerRef = useRef<any>(null);
+  const timerStateRef = useRef<TimerState>(timerState);
+
+  useEffect(() => {
+    timerStateRef.current = timerState;
+  }, [timerState]);
 
   // Consulta o estado do cronômetro no servidor
   const fetchTimerStatus = useCallback(async () => {
@@ -51,16 +56,17 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       if (!res.ok) throw new Error('Falha ao obter status');
       const data = await res.json();
       if (mutationPendingRef.current || revision !== syncRevisionRef.current) return;
+      const currentTimerState = timerStateRef.current;
       const extensionTimer = latestExtensionTimerRef.current;
       const cloudStartTime = Number(data.startTime);
-      const pauseRefTime = Number(extensionTimer?.restStartTime || timerState.restStartTime);
+      const pauseRefTime = Number(extensionTimer?.restStartTime || currentTimerState.restStartTime);
       const resetRefTime = Number(extensionTimer?.resetAt || lastResetActionTimeRef.current);
 
       // Se o widget ou a extensão está em STOPPED (resetado), um snapshot RUNNING ou PAUSED
       // cujo startTime ou restStartTime foi antes ou durante o reset ou recente após reset (< 5s)
       // é obsoleto e nunca deve reverter o timer!
       if (
-        (timerState.status === 'STOPPED' || extensionTimer?.status === 'STOPPED') &&
+        (currentTimerState.status === 'STOPPED' || extensionTimer?.status === 'STOPPED') &&
         (data.status === 'RUNNING' || data.status === 'PAUSED') &&
         (
           (Number.isFinite(cloudStartTime) && Number.isFinite(resetRefTime) && cloudStartTime <= resetRefTime) ||
@@ -73,7 +79,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       // Se o widget ou a extensão está em PAUSED, um snapshot RUNNING cujo startTime foi antes ou durante a pausa
       // é obsoleto e nunca deve reverter o timer!
       if (
-        (timerState.status === 'PAUSED' || extensionTimer?.status === 'PAUSED') &&
+        (currentTimerState.status === 'PAUSED' || extensionTimer?.status === 'PAUSED') &&
         data.status === 'RUNNING' &&
         Number.isFinite(cloudStartTime) &&
         Number.isFinite(pauseRefTime) &&
@@ -84,10 +90,10 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
 
       // Se o widget ou a extensão está em RUNNING, um snapshot PAUSED cujo restStartTime foi antes ou durante o foco
       // ou recente após o início é obsoleto e nunca deve reverter o timer para pausa!
-      const currentStudyStart = Number(extensionTimer?.startTime || timerState.startTime);
+      const currentStudyStart = Number(extensionTimer?.startTime || currentTimerState.startTime);
       const cloudRestTime = Number(data.restStartTime);
       if (
-        (timerState.status === 'RUNNING' || extensionTimer?.status === 'RUNNING') &&
+        (currentTimerState.status === 'RUNNING' || extensionTimer?.status === 'RUNNING') &&
         data.status === 'PAUSED' &&
         (
           (Number.isFinite(cloudRestTime) && Number.isFinite(currentStudyStart) && cloudRestTime <= currentStudyStart) ||
@@ -116,6 +122,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
         return;
       }
 
+      timerStateRef.current = data;
       setTimerState(data);
       setIsOnline(true);
 
@@ -179,6 +186,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       if (ext.status === 'PAUSED') {
         lastPauseActionTimeRef.current = Date.now();
         lastStartActionTimeRef.current = 0;
+        mutationPendingRef.current = true;
         // Persiste a pausa no backend usando a sessão autenticada com cookies da aba web
         apiFetch('/api/timer/pause', {
           method: 'POST',
@@ -188,13 +196,18 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
           .then((r) => (r.ok ? r.json() : null))
           .then((serverData) => {
             if (serverData && serverData.status === 'PAUSED') {
+              timerStateRef.current = serverData;
               setTimerState(serverData);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            mutationPendingRef.current = false;
+          });
       } else if (ext.status === 'RUNNING') {
         lastStartActionTimeRef.current = Date.now();
         lastPauseActionTimeRef.current = 0;
+        mutationPendingRef.current = true;
         // Persiste a retomada/início no backend usando a sessão autenticada com cookies da aba web
         apiFetch('/api/timer/start', {
           method: 'POST',
@@ -208,14 +221,19 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
           .then((r) => (r.ok ? r.json() : null))
           .then((serverData) => {
             if (serverData && serverData.status === 'RUNNING') {
+              timerStateRef.current = serverData;
               setTimerState(serverData);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            mutationPendingRef.current = false;
+          });
       } else if (ext.status === 'STOPPED') {
         lastResetActionTimeRef.current = Date.now();
         lastStartActionTimeRef.current = 0;
         lastPauseActionTimeRef.current = 0;
+        mutationPendingRef.current = true;
         apiFetch('/api/timer/reset', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -223,10 +241,14 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
           .then((r) => (r.ok ? r.json() : null))
           .then((serverData) => {
             if (serverData && serverData.status === 'STOPPED') {
+              timerStateRef.current = serverData;
               setTimerState(serverData);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            mutationPendingRef.current = false;
+          });
       }
       if (Number.isFinite(ext.serverOffset)) serverOffsetRef.current = ext.serverOffset;
       const now = Date.now() + serverOffsetRef.current;
@@ -242,6 +264,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
     };
 
     const handleExtensionMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
       if (event.data?.source === 'cfo-extension' && event.data?.type === 'TIMER_SYNC_FROM_EXTENSION') {
         handleExtensionData(event.data.payload);
       }
@@ -360,6 +383,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       if (typeof data.serverTime === 'number') {
         serverOffsetRef.current = data.serverTime - Date.now();
       }
+      timerStateRef.current = data;
       setTimerState(data);
       if (typeof window !== 'undefined') {
         window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, '*');
@@ -420,6 +444,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       if (typeof data.serverTime === 'number') {
         serverOffsetRef.current = data.serverTime - Date.now();
       }
+      timerStateRef.current = data;
       setTimerState(data);
       if (typeof window !== 'undefined') {
         window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, '*');
@@ -462,11 +487,9 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
     lastResetActionTimeRef.current = Date.now();
     lastStartActionTimeRef.current = 0;
     lastPauseActionTimeRef.current = 0;
+    const pendingLogMinutes = shouldLogTime && resetModal && onLogStudyTime ? resetModal.minutes : 0;
     setDisplayMs(0);
     setRestDisplayMs(0);
-    if (shouldLogTime && resetModal && onLogStudyTime) {
-      onLogStudyTime(resetModal.minutes);
-    }
     setResetModal(null);
 
     if (typeof window !== 'undefined') {
@@ -497,9 +520,13 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       });
       if (!res.ok) throw new Error('Falha ao sincronizar cronômetro');
       const data = await res.json();
+      if (pendingLogMinutes > 0 && onLogStudyTime) {
+        onLogStudyTime(pendingLogMinutes);
+      }
       if (typeof data.serverTime === 'number') {
         serverOffsetRef.current = data.serverTime - Date.now();
       }
+      timerStateRef.current = data;
       setTimerState(data);
       if (typeof window !== 'undefined') {
         window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, '*');

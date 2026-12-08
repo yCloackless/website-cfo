@@ -192,6 +192,7 @@ import { AuditRepository } from '../src/db/repositories';
 import {
   buildStudyCalendarSummaries,
   deleteGoogleCalendarEvents,
+  getBackendCalendarStatus,
   GoogleCalendarAuthError,
 } from '../src/services/calendarService';
 
@@ -245,6 +246,55 @@ test('Calendar event deletion helper builds CFO summaries, deduplicates IDs, and
       () => deleteGoogleCalendarEvents(null, { eventIds: ['evt_1'] }),
       (err: any) => err instanceof GoogleCalendarAuthError
     );
+  } finally {
+    globalThis.fetch = nativeFetch;
+    if (nativeStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = nativeStorage;
+  }
+});
+
+test('getBackendCalendarStatus flags transient errors with statusCheckFailed so permanent cache is not wiped', async () => {
+  const nativeFetch = globalThis.fetch;
+  const nativeStorage = (globalThis as any).localStorage;
+  (globalThis as any).localStorage = { getItem: () => null };
+
+  try {
+    // 1. Simulate 503 Service Unavailable (e.g. cold start / deploy)
+    globalThis.fetch = (async () =>
+      new Response('Service Unavailable', { status: 503 })) as typeof fetch;
+
+    const status503 = await getBackendCalendarStatus();
+    assert.equal(status503.connected, false);
+    assert.equal(status503.statusCheckFailed, true);
+
+    // 2. Simulate network error
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNRESET');
+    }) as typeof fetch;
+
+    const statusNetErr = await getBackendCalendarStatus();
+    assert.equal(statusNetErr.connected, false);
+    assert.equal(statusNetErr.statusCheckFailed, true);
+
+    // 3. Simulate authoritative 200 OK connected response
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          connected: true,
+          permanent: true,
+          email: 'cadete@cbmerj.rj.gov.br',
+          name: 'Cadete',
+          hasRefreshToken: true,
+          needsClientSecret: false,
+          clientIdConfigured: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const statusOk = await getBackendCalendarStatus();
+    assert.equal(statusOk.connected, true);
+    assert.equal(statusOk.permanent, true);
+    assert.equal(statusOk.statusCheckFailed, undefined);
   } finally {
     globalThis.fetch = nativeFetch;
     if (nativeStorage === undefined) delete (globalThis as any).localStorage;

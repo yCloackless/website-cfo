@@ -28,6 +28,7 @@ import {
   QuestionAuditRepository,
 } from '../db/repositories';
 import { getDb } from '../db/database';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -231,7 +232,7 @@ export class ExamService {
     if (params.fileId) {
       const file = this.fileRepo.findById(params.fileId);
       if (file && fs.existsSync(file.storagePath) && file.mimeType === 'application/pdf') {
-        const cropDir = path.resolve(process.cwd(), 'data', 'exam_crops', `exam_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+        const cropDir = path.resolve(process.cwd(), 'data', 'exam_crops', `exam_${Date.now()}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`);
         const detResult = await this.runDeterministicPythonDetector(file.storagePath, cropDir);
 
         if (detResult && detResult.success && detResult.totalQuestionsDetected > 0) {
@@ -433,9 +434,15 @@ export class ExamService {
     }
 
     const scriptPath = path.resolve(process.cwd(), 'scripts', 'pdf_question_detector.py');
-    const outDir = path.resolve(process.cwd(), 'data', 'exam_crops', `preview_${examId}`);
+    const cropsRoot = path.resolve(process.cwd(), 'data', 'exam_crops');
+    const safeExamId = path.basename(examId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safePageNum = Math.max(1, Math.trunc(Number(pageNumber)));
+    const outDir = path.resolve(cropsRoot, `preview_${safeExamId}`);
+    if (!outDir.startsWith(cropsRoot + path.sep)) {
+      return { success: false, error: 'INVALID_EXAM_PATH' };
+    }
     fs.mkdirSync(outDir, { recursive: true });
-    const outFile = path.join(outDir, `page_${pageNumber}.webp`);
+    const outFile = path.join(outDir, `page_${safePageNum}.webp`);
 
     try {
       const { stdout } = await execFileAsync('python', [
@@ -494,7 +501,12 @@ export class ExamService {
       throw new Error('INVALID_BOUNDING_BOX_DIMENSIONS');
     }
 
-    const cropDir = path.resolve(process.cwd(), 'data', 'exam_crops', `manual_${exam.id}`);
+    const cropsRoot = path.resolve(process.cwd(), 'data', 'exam_crops');
+    const safeExamId = path.basename(exam.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cropDir = path.resolve(cropsRoot, `manual_${safeExamId}`);
+    if (!cropDir.startsWith(cropsRoot + path.sep)) {
+      throw new Error('INVALID_EXAM_PATH');
+    }
     fs.mkdirSync(cropDir, { recursive: true });
     const outputFileName = `q${question.questionNumber}_seg_${Date.now()}_original.webp`;
     const outputFilePath = path.join(cropDir, outputFileName);
