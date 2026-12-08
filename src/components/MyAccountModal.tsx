@@ -851,7 +851,7 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 min-[380px]:p-4 bg-black/80 backdrop-blur-xs animate-in fade-in overflow-y-auto">
       <div
-        className={`rounded-2xl max-w-2xl w-full shadow-2xl border overflow-hidden flex flex-col transition-colors my-auto max-h-[90vh] max-h-[90dvh] min-w-0 ${
+        className={`rounded-2xl max-w-4xl w-full shadow-2xl border overflow-hidden flex flex-col transition-colors my-auto max-h-[90vh] max-h-[90dvh] min-w-0 ${
           isNotion
             ? isDark
               ? 'bg-[#202020] border-white/[0.08] text-[#e6e6e4]'
@@ -864,7 +864,7 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
       >
         {/* Header */}
         <div
-          className={`px-4 sm:px-6 py-4 border-b flex items-center justify-between ${
+          className={`px-4 sm:px-6 py-4 border-b flex items-center justify-between shrink-0 ${
             isNotion
               ? isDark
                 ? 'border-white/[0.08] bg-[#191919]'
@@ -912,7 +912,7 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
 
         {/* Sub-Navigation Tabs */}
         <div
-          className={`px-3 sm:px-6 pt-3 flex gap-1 sm:gap-2 border-b text-xs font-semibold overflow-x-auto scrollbar-none ${
+          className={`px-3 sm:px-6 pt-3 flex gap-1 sm:gap-2 border-b text-xs font-semibold overflow-x-auto scrollbar-none shrink-0 ${
             isNotion
               ? isDark
                 ? 'border-white/[0.08] bg-[#202020]'
@@ -932,7 +932,7 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
                   setActiveSubTab(id);
                   setStatusMessage(null);
                 }}
-                className={`pb-2.5 px-3 border-b-2 transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+                className={`pb-2.5 px-3 border-b-2 transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 ${
                   isActive
                     ? isNotion
                       ? isDark
@@ -958,7 +958,7 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
         </div>
 
         {/* Modal Body with Scroll */}
-        <div className="p-4 sm:p-6 overflow-y-auto space-y-5 min-w-0">
+        <div className="p-4 sm:p-6 overflow-y-auto space-y-5 min-w-0 flex-1 min-h-0">
           {/* Status Message Alert */}
           {statusMessage && (
             <div
