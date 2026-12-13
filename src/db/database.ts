@@ -92,6 +92,25 @@ BEGIN
 END $$;
 `;
 
+const POSTGRES_CONSENT_PRIVACY_POLICY_MIGRATION = `
+DO $$
+DECLARE
+  check_name TEXT;
+BEGIN
+  FOR check_name IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'public.consent_records'::regclass
+      AND c.contype = 'c' AND a.attname = 'category'
+  LOOP
+    EXECUTE format('ALTER TABLE public.consent_records DROP CONSTRAINT %I', check_name);
+  END LOOP;
+  ALTER TABLE public.consent_records ADD CONSTRAINT consent_records_category_check
+    CHECK (category IN ('necessary', 'analytics', 'marketing', 'preferences', 'ai_processing', 'terms_of_use', 'privacy_policy'));
+END $$;
+`;
+
 const dynamicRequire = createRequire(process.cwd() + '/');
 
 export interface Migration {
@@ -1785,6 +1804,32 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_study_diary_user_month ON study_diary_entries(user_id, entry_date);
     `,
   },
+  {
+    id: 44,
+    name: '044_consent_records_privacy_policy',
+    sql: `
+      CREATE TABLE IF NOT EXISTS consent_records_new (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        category TEXT NOT NULL CHECK (category IN ('necessary', 'analytics', 'marketing', 'preferences', 'ai_processing', 'terms_of_use', 'privacy_policy')),
+        policy_version TEXT NOT NULL,
+        terms_version TEXT,
+        status TEXT NOT NULL DEFAULT 'granted' CHECK (status IN ('granted', 'revoked')),
+        ip_hash TEXT,
+        user_agent TEXT,
+        granted_at TEXT NOT NULL,
+        revoked_at TEXT,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      INSERT INTO consent_records_new (id, user_id, category, policy_version, terms_version, status, ip_hash, user_agent, granted_at, revoked_at)
+      SELECT id, user_id, category, policy_version, terms_version, status, ip_hash, user_agent, granted_at, revoked_at FROM consent_records;
+      DROP TABLE consent_records;
+      ALTER TABLE consent_records_new RENAME TO consent_records;
+      CREATE INDEX IF NOT EXISTS idx_consent_records_user_id ON consent_records(user_id);
+      CREATE INDEX IF NOT EXISTS idx_consent_records_category ON consent_records(category);
+      CREATE INDEX IF NOT EXISTS idx_consent_records_status ON consent_records(status);
+    `,
+  },
 ];
 
 
@@ -1862,7 +1907,7 @@ export class DatabaseService {
         // The initial schema already includes the support role, and rebuilding
         // tables on PostgreSQL would be destructive and use SQLite syntax.
         const migrationSql = this.postgres
-          ? (migration.id === 6 ? '' : postgresMigrationSql(migration.sql))
+          ? (migration.id === 6 ? '' : migration.id === 44 ? POSTGRES_CONSENT_PRIVACY_POLICY_MIGRATION : postgresMigrationSql(migration.sql))
           : (migration.id === 37 || migration.id === 38 ? '' : migration.sql);
         // PRAGMA foreign_keys must be changed OUTSIDE the transaction used to rebuild tables.
         if (!this.postgres && migration.id === 6) this.db.exec('PRAGMA foreign_keys = OFF;');

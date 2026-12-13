@@ -743,7 +743,7 @@ export class AnkiRepository {
 
       this.db.exec('COMMIT;');
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
 
@@ -844,54 +844,61 @@ export class AnkiRepository {
     const now = new Date().toISOString();
     const tagsStr = (data.tags || []).filter(Boolean).join(' ');
     const importance = normalizeImportance(data.importance);
+    const generatedCardIds: string[] = [];
 
-    this.db.prepare(`
-      INSERT INTO anki_notes (id, user_id, notetype_id, guid, fields_json, tags, importance, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(noteId, userId, notetype.id, guid, JSON.stringify(data.fields), tagsStr, importance, now, now);
+    this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      this.db.prepare(`
+        INSERT INTO anki_notes (id, user_id, notetype_id, guid, fields_json, tags, importance, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(noteId, userId, notetype.id, guid, JSON.stringify(data.fields), tagsStr, importance, now, now);
 
-    // 3. Generate Cards based on NoteType kind
-    const generatedCards: AnkiCard[] = [];
+      // 3. Generate Cards based on NoteType kind
+      if (notetype.kind === 'cloze') {
+        // Cloze note: generates cards based on {{c1::}}, {{c2::}}, etc.
+        const clozes = AnkiRenderer.extractClozeOrdinals(data.fields);
+        for (const clozeOrd of clozes) {
+          const cardId = crypto.randomUUID();
+          const templateOrd = clozeOrd - 1; // 0-indexed template ordinal
 
-    if (notetype.kind === 'cloze') {
-      // Cloze note: generates cards based on {{c1::}}, {{c2::}}, etc.
-      const clozes = AnkiRenderer.extractClozeOrdinals(data.fields);
-      for (const clozeOrd of clozes) {
-        const cardId = crypto.randomUUID();
-        const templateOrd = clozeOrd - 1; // 0-indexed template ordinal
+          this.db.prepare(`
+            INSERT INTO anki_cards (
+              id, user_id, note_id, deck_id, template_ord, queue, card_type, due,
+              interval_days, ease_factor, reps, lapses, difficulty, stability,
+              flags, is_marked, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 2.5, 0, 0, 0.0, 0.0, 0, 0, ?, ?)
+          `).run(cardId, userId, noteId, deck.id, templateOrd, now, now);
 
-        this.db.prepare(`
-          INSERT INTO anki_cards (
-            id, user_id, note_id, deck_id, template_ord, queue, card_type, due,
-            interval_days, ease_factor, reps, lapses, difficulty, stability,
-            flags, is_marked, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 2.5, 0, 0, 0.0, 0.0, 0, 0, ?, ?)
-        `).run(cardId, userId, noteId, deck.id, templateOrd, now, now);
-
-        generatedCards.push(this.getCard(userId, cardId)!);
-      }
-    } else {
-      // Standard note: generates 1 card per template in the notetype
-      for (let i = 0; i < notetype.templates.length; i++) {
-        // If Basic (optional reversed), check if Back field has content
-        if (i === 1 && notetype.templates.length === 2 && notetype.name.includes('optional')) {
-          const backContent = data.fields[1] || '';
-          if (!backContent.trim()) continue;
+          generatedCardIds.push(cardId);
         }
+      } else {
+        // Standard note: generates 1 card per template in the notetype
+        for (let i = 0; i < notetype.templates.length; i++) {
+          // If Basic (optional reversed), check if Back field has content
+          if (i === 1 && notetype.templates.length === 2 && notetype.name.includes('optional')) {
+            const backContent = data.fields[1] || '';
+            if (!backContent.trim()) continue;
+          }
 
-        const cardId = crypto.randomUUID();
-        this.db.prepare(`
-          INSERT INTO anki_cards (
-            id, user_id, note_id, deck_id, template_ord, queue, card_type, due,
-            interval_days, ease_factor, reps, lapses, difficulty, stability,
-            flags, is_marked, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 2.5, 0, 0, 0.0, 0.0, 0, 0, ?, ?)
-        `).run(cardId, userId, noteId, deck.id, i, now, now);
+          const cardId = crypto.randomUUID();
+          this.db.prepare(`
+            INSERT INTO anki_cards (
+              id, user_id, note_id, deck_id, template_ord, queue, card_type, due,
+              interval_days, ease_factor, reps, lapses, difficulty, stability,
+              flags, is_marked, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 2.5, 0, 0, 0.0, 0.0, 0, 0, ?, ?)
+          `).run(cardId, userId, noteId, deck.id, i, now, now);
 
-        generatedCards.push(this.getCard(userId, cardId)!);
+          generatedCardIds.push(cardId);
+        }
       }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
     }
 
+    const generatedCards = generatedCardIds.map((cardId) => this.getCard(userId, cardId)!);
     const note = this.getNote(userId, noteId)!;
     return { note, cards: generatedCards };
   }
@@ -939,47 +946,55 @@ export class AnkiRepository {
     const now = new Date().toISOString();
     const tagsStr = Array.isArray(tags) ? tags.filter(Boolean).join(' ') : existing.tags.join(' ');
     const finalImportance = importance ? normalizeImportance(importance) : existing.importance;
-
-    this.db.prepare(`
-      UPDATE anki_notes
-      SET fields_json = ?, tags = ?, importance = ?, updated_at = ?
-      WHERE user_id = ? AND id = ?
-    `).run(JSON.stringify(fields), tagsStr, finalImportance, now, userId, noteId);
-
-    // Synchronize cards for Cloze notes
     const notetype = this.getNoteType(userId, existing.notetypeId);
-    if (notetype?.kind === 'cloze') {
-      const existingCards = this.db.prepare(`
-        SELECT id, template_ord, deck_id FROM anki_cards WHERE user_id = ? AND note_id = ?
-      `).all(userId, noteId) as any[];
+    const fallbackDecks = notetype?.kind === 'cloze' ? this.listDecks(userId) : [];
 
-      const clozes = AnkiRenderer.extractClozeOrdinals(fields);
-      const desiredOrds = new Set(clozes.map((c) => c - 1));
-      const existingOrds = new Set(existingCards.map((c) => c.template_ord));
+    this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      this.db.prepare(`
+        UPDATE anki_notes
+        SET fields_json = ?, tags = ?, importance = ?, updated_at = ?
+        WHERE user_id = ? AND id = ?
+      `).run(JSON.stringify(fields), tagsStr, finalImportance, now, userId, noteId);
 
-      // 1. Remove cards whose cloze ordinals no longer exist
-      for (const card of existingCards) {
-        if (!desiredOrds.has(card.template_ord)) {
-          this.db.prepare(`DELETE FROM anki_cards WHERE user_id = ? AND id = ?`).run(userId, card.id);
+      // Synchronize cards for Cloze notes
+      if (notetype?.kind === 'cloze') {
+        const existingCards = this.db.prepare(`
+          SELECT id, template_ord, deck_id FROM anki_cards WHERE user_id = ? AND note_id = ?
+        `).all(userId, noteId) as any[];
+
+        const clozes = AnkiRenderer.extractClozeOrdinals(fields);
+        const desiredOrds = new Set(clozes.map((c) => c - 1));
+        const existingOrds = new Set(existingCards.map((c) => c.template_ord));
+
+        // 1. Remove cards whose cloze ordinals no longer exist
+        for (const card of existingCards) {
+          if (!desiredOrds.has(card.template_ord)) {
+            this.db.prepare(`DELETE FROM anki_cards WHERE user_id = ? AND id = ?`).run(userId, card.id);
+          }
         }
-      }
 
-      // 2. Insert new cards for newly added cloze ordinals
-      const fallbackDeckId = existingCards[0]?.deck_id || this.listDecks(userId)[0]?.id;
-      if (fallbackDeckId) {
-        for (const ord of desiredOrds) {
-          if (!existingOrds.has(ord)) {
-            const newCardId = crypto.randomUUID();
-            this.db.prepare(`
-              INSERT INTO anki_cards (
-                id, user_id, note_id, deck_id, template_ord, queue, card_type, due,
-                interval_days, ease_factor, reps, lapses, difficulty, stability,
-                flags, is_marked, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 2.5, 0, 0, 0.0, 0.0, 0, 0, ?, ?)
-            `).run(newCardId, userId, noteId, fallbackDeckId, ord, now, now);
+        // 2. Insert new cards for newly added cloze ordinals
+        const fallbackDeckId = existingCards[0]?.deck_id || fallbackDecks[0]?.id;
+        if (fallbackDeckId) {
+          for (const ord of desiredOrds) {
+            if (!existingOrds.has(ord)) {
+              const newCardId = crypto.randomUUID();
+              this.db.prepare(`
+                INSERT INTO anki_cards (
+                  id, user_id, note_id, deck_id, template_ord, queue, card_type, due,
+                  interval_days, ease_factor, reps, lapses, difficulty, stability,
+                  flags, is_marked, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 2.5, 0, 0, 0.0, 0.0, 0, 0, ?, ?)
+              `).run(newCardId, userId, noteId, fallbackDeckId, ord, now, now);
+            }
           }
         }
       }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
     }
 
     if (removedMedia.length > 0) {
@@ -1040,7 +1055,7 @@ export class AnkiRepository {
 
       this.db.exec('COMMIT;');
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
 
@@ -1210,18 +1225,19 @@ export class AnkiRepository {
     rating: Rating,
     elapsedTimeMs: number = 0
   ): { updatedCard: AnkiCard; revlog: AnkiRevlog } {
-    const card = this.getCard(userId, cardId);
-    if (!card) throw new Error('CARD_NOT_FOUND');
-
-    const deckConfig = this.getDeckConfigForDeck(userId, card.deckId);
-    const scheduler = new AnkiScheduler(deckConfig.config);
-    const now = new Date();
-    const { updatedCard, revlog } = scheduler.rateCard(card, rating, now, elapsedTimeMs);
     const revlogId = crypto.randomUUID();
 
-    // Persist card and revlog atomically
+    // Read current card state and persist card + revlog atomically inside one transaction
     this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
     try {
+      const card = this.getCard(userId, cardId);
+      if (!card) throw new Error('CARD_NOT_FOUND');
+
+      const deckConfig = this.getDeckConfigForDeck(userId, card.deckId);
+      const scheduler = new AnkiScheduler(deckConfig.config);
+      const now = new Date();
+      const { updatedCard, revlog } = scheduler.rateCard(card, rating, now, elapsedTimeMs);
+
       this.db.prepare(`
         UPDATE anki_cards
         SET queue = ?, card_type = ?, due = ?, interval_days = ?, ease_factor = ?,
@@ -1262,15 +1278,15 @@ export class AnkiRepository {
         revlog.reviewType
       );
       this.db.exec('COMMIT;');
+
+      return {
+        updatedCard,
+        revlog: { ...revlog, id: revlogId },
+      };
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
-
-    return {
-      updatedCard,
-      revlog: { ...revlog, id: revlogId },
-    };
   }
 
   public rescheduleCardsForConfig(
@@ -1535,22 +1551,35 @@ export class AnkiRepository {
   }
 
   public bulkSetImportance(userId: string, cardIds: string[], importance: FlashcardImportance): number {
-    if (!cardIds || cardIds.length === 0) return 0;
+    const cleanIds = Array.from(new Set((cardIds || []).filter((id) => typeof id === 'string' && id.trim().length > 0)));
+    if (cleanIds.length === 0) return 0;
     const norm = normalizeImportance(importance);
     const now = new Date().toISOString();
-    const placeholders = cardIds.map(() => '?').join(', ');
+    let updated = 0;
 
-    // Multi-tenant safe update of note importance for the selected cards
-    const res = this.db.prepare(`
-      UPDATE anki_notes
-      SET importance = ?, updated_at = ?
-      WHERE user_id = ?
-        AND id IN (
-          SELECT DISTINCT note_id FROM anki_cards WHERE user_id = ? AND id IN (${placeholders})
-        )
-    `).run(norm, now, userId, userId, ...cardIds) as any;
+    this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
+    try {
+      for (let i = 0; i < cleanIds.length; i += 400) {
+        const chunk = cleanIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        // Multi-tenant safe update of note importance for the selected cards
+        const res = this.db.prepare(`
+          UPDATE anki_notes
+          SET importance = ?, updated_at = ?
+          WHERE user_id = ?
+            AND id IN (
+              SELECT DISTINCT note_id FROM anki_cards WHERE user_id = ? AND id IN (${placeholders})
+            )
+        `).run(norm, now, userId, userId, ...chunk) as any;
+        updated += Number(res.changes || 0);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
 
-    return res.changes || 0;
+    return updated;
   }
 
   public bulkMoveCards(userId: string, cardIds: string[], targetDeckId: string): number {
@@ -1651,56 +1680,62 @@ export class AnkiRepository {
     const cleanIds = Array.from(new Set(cardIds.filter(id => typeof id === 'string' && id.trim().length > 0)));
     if (cleanIds.length === 0) return 0;
 
-    const placeholders = cleanIds.map(() => '?').join(', ');
+    // Multi-tenant check: identify which cards actually belong to this user in anki_cards & legacy flashcards
+    const targetCardIds: string[] = [];
+    const legacyIds: string[] = [];
+    const hasLegacyFlashcards = this.hasTable('flashcards');
 
-    // Multi-tenant check: identify which cards actually belong to this user in anki_cards
-    const userCards = this.db.prepare(`
-      SELECT id, note_id FROM anki_cards WHERE user_id = ? AND id IN (${placeholders})
-    `).all(userId, ...cleanIds) as any[];
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const userCards = this.db.prepare(`
+        SELECT id, note_id FROM anki_cards WHERE user_id = ? AND id IN (${placeholders})
+      `).all(userId, ...chunk) as any[];
+      for (const c of userCards) targetCardIds.push(c.id);
 
-    // Also check if any card exists in legacy flashcards belonging to this user
-    let legacyIds: string[] = [];
-    if (this.hasTable('flashcards')) {
-      const legacyUserCards = this.db.prepare(`
-        SELECT id FROM flashcards WHERE user_id = ? AND id IN (${placeholders})
-      `).all(userId, ...cleanIds) as any[];
-      legacyIds = legacyUserCards.map(c => c.id);
+      if (hasLegacyFlashcards) {
+        const legacyUserCards = this.db.prepare(`
+          SELECT id FROM flashcards WHERE user_id = ? AND id IN (${placeholders})
+        `).all(userId, ...chunk) as any[];
+        for (const c of legacyUserCards) legacyIds.push(c.id);
+      }
     }
 
-    if (userCards.length === 0 && legacyIds.length === 0) {
+    if (targetCardIds.length === 0 && legacyIds.length === 0) {
       return 0;
     }
 
-    const targetCardIds = userCards.map(c => c.id);
     const allDeletedIds = Array.from(new Set([...targetCardIds, ...legacyIds]));
-    const targetPlaceholders = allDeletedIds.map(() => '?').join(', ');
 
     let orphanMedia: string[] = [];
 
     this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
     try {
-      if (allDeletedIds.length > 0) {
+      for (let i = 0; i < allDeletedIds.length; i += 400) {
+        const chunk = allDeletedIds.slice(i, i + 400);
+        const targetPlaceholders = chunk.map(() => '?').join(', ');
+
         // 1. Remove dependent review logs
         this.db.prepare(`
           DELETE FROM anki_revlog WHERE user_id = ? AND card_id IN (${targetPlaceholders})
-        `).run(userId, ...allDeletedIds);
+        `).run(userId, ...chunk);
 
         // 2. Remove cards from anki_cards
         this.db.prepare(`
           DELETE FROM anki_cards WHERE user_id = ? AND id IN (${targetPlaceholders})
-        `).run(userId, ...allDeletedIds);
+        `).run(userId, ...chunk);
 
         // 3. Delete from legacy tables (so startup / deploy never brings them back)
         if (this.hasTable('flashcard_reviews')) {
           this.db.prepare(`
             DELETE FROM flashcard_reviews WHERE user_id = ? AND flashcard_id IN (${targetPlaceholders})
-          `).run(userId, ...allDeletedIds);
+          `).run(userId, ...chunk);
         }
 
-        if (this.hasTable('flashcards')) {
+        if (hasLegacyFlashcards) {
           this.db.prepare(`
             DELETE FROM flashcards WHERE user_id = ? AND id IN (${targetPlaceholders})
-          `).run(userId, ...allDeletedIds);
+          `).run(userId, ...chunk);
         }
       }
 
@@ -1731,7 +1766,7 @@ export class AnkiRepository {
 
       this.db.exec('COMMIT;');
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
 
@@ -2093,10 +2128,10 @@ export class AnkiRepository {
 
     if (!row) return false;
 
-    const references = this.db.prepare(`
-      SELECT COUNT(*) as count FROM anki_notes
-      WHERE user_id = ? AND instr(fields_json, ?) > 0
-    `).get(userId, safeFilename) as any;
+    const refQuery = Boolean(this.db?.isPostgres)
+      ? `SELECT COUNT(*) as count FROM anki_notes WHERE user_id = ? AND strpos(fields_json, ?) > 0`
+      : `SELECT COUNT(*) as count FROM anki_notes WHERE user_id = ? AND instr(fields_json, ?) > 0`;
+    const references = this.db.prepare(refQuery).get(userId, safeFilename) as any;
     if (Number(references?.count || 0) > 0) {
       throw new Error('MEDIA_IN_USE');
     }
@@ -2125,10 +2160,10 @@ export class AnkiRepository {
       if (!filename || typeof filename !== 'string') continue;
       const safeFilename = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
 
-      const refCheck = this.db.prepare(`
-        SELECT COUNT(*) as count FROM anki_notes
-        WHERE user_id = ? AND instr(fields_json, ?) > 0
-      `).get(userId, safeFilename) as any;
+      const refQuery = Boolean(this.db?.isPostgres)
+        ? `SELECT COUNT(*) as count FROM anki_notes WHERE user_id = ? AND strpos(fields_json, ?) > 0`
+        : `SELECT COUNT(*) as count FROM anki_notes WHERE user_id = ? AND instr(fields_json, ?) > 0`;
+      const refCheck = this.db.prepare(refQuery).get(userId, safeFilename) as any;
 
       if (!refCheck || refCheck.count === 0) {
         const deleted = await this.deleteMedia(userId, safeFilename);

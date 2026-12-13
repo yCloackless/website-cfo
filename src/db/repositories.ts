@@ -69,6 +69,47 @@ import {
 import { normalizeImportance } from '../services/anki/ankiImportance';
 import { HoneypotMetrics } from '../services/honeypot/honeypotTypes';
 
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&');
+}
+
+function tableExists(db: any, tableName: string): boolean {
+  try {
+    const isPostgres = Boolean(db?.isPostgres);
+    const query = isPostgres
+      ? `SELECT count(*) as cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?`
+      : `SELECT count(*) as cnt FROM sqlite_master WHERE type='table' AND name = ?`;
+    const row = db.prepare(query).get(tableName) as any;
+    return Number(row?.cnt || 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+function decryptFieldSafe(val: unknown, context: string): string | null {
+  if (typeof val !== 'string' || !val) return null;
+  try {
+    return decryptField(val, context);
+  } catch {
+    return null;
+  }
+}
+
+function runInTransaction<T>(db: any, fn: () => T): T {
+  if (typeof db?.exec !== 'function') {
+    return fn();
+  }
+  db.exec('BEGIN IMMEDIATE TRANSACTION;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
+}
+
 function normalizeExamOptions(raw: unknown): ExamOption[] {
   if (!Array.isArray(raw)) return [];
 
@@ -158,14 +199,15 @@ export class UserRepository {
     if (!clean || clean.length > 128 || /[@%\\\s\x00-\x1f]/.test(clean)) {
       return null;
     }
-    const escaped = clean.replace(/[\\%_]/g, '\\$&');
-    const row = this.db
-      .prepare("SELECT * FROM users WHERE LOWER(email) LIKE ? ESCAPE '\\' AND status = 'active' LIMIT 1")
-      .get(`${escaped}@%`) as any;
-    if (!row || typeof row.email !== 'string' || row.email.toLowerCase().split('@')[0] !== clean) {
+    const escaped = escapeLikePattern(clean);
+    const rows = this.db
+      .prepare("SELECT * FROM users WHERE LOWER(email) LIKE ? ESCAPE '\\' AND status = 'active' LIMIT 2")
+      .all(`${escaped}@%`) as any[];
+    const matches = rows.filter((r) => typeof r?.email === 'string' && r.email.toLowerCase().split('@')[0] === clean);
+    if (matches.length !== 1) {
       return null;
     }
-    return this.mapUser(row);
+    return this.mapUser(matches[0]);
   }
 
   public updatePasswordHash(userId: string, newHash: string): void {
@@ -220,6 +262,27 @@ export class UserRepository {
    * Detaches personal identity while keeping referential integrity for non-personal
    * audit logs, historical exam bank records, and financial transaction requirements.
    */
+  public collectUserStorageArtifacts(userId: string): {
+    avatarUrl: string | null;
+    uploadedFiles: string[];
+    ankiMedia: string[];
+  } {
+    const profileRow = tableExists(this.db, 'profiles')
+      ? (this.db.prepare('SELECT avatar_url FROM profiles WHERE user_id = ?').get(userId) as { avatar_url?: string | null } | undefined)
+      : undefined;
+    const uploadedRows = tableExists(this.db, 'uploaded_files')
+      ? (this.db.prepare('SELECT storage_path FROM uploaded_files WHERE user_id = ?').all(userId) as Array<{ storage_path?: string }>)
+      : [];
+    const ankiMediaRows = tableExists(this.db, 'anki_media')
+      ? (this.db.prepare('SELECT storage_path FROM anki_media WHERE user_id = ?').all(userId) as Array<{ storage_path?: string }>)
+      : [];
+    return {
+      avatarUrl: profileRow?.avatar_url ?? null,
+      uploadedFiles: uploadedRows.map((r) => String(r.storage_path || '')).filter(Boolean),
+      ankiMedia: ankiMediaRows.map((r) => String(r.storage_path || '')).filter(Boolean),
+    };
+  }
+
   public anonymizeUser(userId: string): boolean {
     const user = this.findById(userId);
     if (!user) return false;
@@ -227,43 +290,118 @@ export class UserRepository {
     const anonUuid = crypto.randomUUID().slice(0, 8);
     const anonEmail = `deleted-${anonUuid}@anonymized.cfo`;
     const anonUsername = `deleted_${anonUuid}`;
+    const originalEmail = user.email.toLowerCase().trim();
     // Unmatchable, salted marker that cannot match any bcrypt attempt
     const unmatchableHash = '$2b$12$ACCOUNT_ANONYMIZED_AND_DELETED_PER_LGPD_REQUEST';
 
-    // 1. Anonymize user record
-    this.db.prepare(
-      `UPDATE users
-       SET email = ?, username = ?, password_hash = ?, status = 'suspended', can_access_notion = FALSE, can_access_ifrj = FALSE, updated_at = ?
-       WHERE id = ?`
-    ).run(anonEmail, anonUsername, unmatchableHash, now, userId);
+    return runInTransaction(this.db, () => {
+      // 1. Anonymize user record
+      this.db.prepare(
+        `UPDATE users
+         SET email = ?, username = ?, password_hash = ?, status = 'suspended', can_access_notion = FALSE, can_access_ifrj = FALSE, updated_at = ?
+         WHERE id = ?`
+      ).run(anonEmail, anonUsername, unmatchableHash, now, userId);
 
-    // 2. Anonymize profile
-    this.db.prepare(
-      `UPDATE profiles
-       SET full_name = 'Usuário Anonimizado', phone = NULL, bio = NULL, avatar_url = NULL, updated_at = ?
-       WHERE user_id = ?`
-    ).run(now, userId);
+      // 2. Anonymize profile
+      this.db.prepare(
+        `UPDATE profiles
+         SET full_name = 'Usuário Anonimizado', phone = NULL, target_exam = NULL, bio = NULL, avatar_url = NULL, updated_at = ?
+         WHERE user_id = ?`
+      ).run(now, userId);
 
-    // 3. Clear sessions, locks, resets, personal diary/study data and transient states
-    const safeRun = (sql: string, ...args: Array<string | number | null>) => {
-      try {
-        this.db.prepare(sql).run(...args);
-      } catch {}
-    };
+      // 3. Purge user-owned personal, study, diary, notification, flashcard and file records
+      // Check table existence before running SQL so missing optional tables in isolated test DBs
+      // never abort an active PostgreSQL transaction.
+      const deleteFromUserTable = (table: string) => {
+        if (tableExists(this.db, table)) {
+          this.db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(userId);
+        }
+      };
 
-    safeRun('DELETE FROM sessions WHERE user_id = ?', userId);
-    safeRun('DELETE FROM cadet_session_locks WHERE user_id = ?', userId);
-    safeRun('DELETE FROM password_resets WHERE user_id = ?', userId);
-    safeRun('DELETE FROM admin_recovery_codes WHERE user_id = ?', userId);
-    safeRun('DELETE FROM user_state_snapshots WHERE user_id = ?', userId);
-    safeRun('DELETE FROM security_notifications WHERE user_id = ?', userId);
-    safeRun('DELETE FROM study_diary_entries WHERE user_id = ?', userId);
-    safeRun('DELETE FROM student_study_profiles WHERE user_id = ?', userId);
-    safeRun('DELETE FROM student_ai_analyses WHERE user_id = ?', userId);
-    safeRun('DELETE FROM student_report_cards WHERE user_id = ?', userId);
-    safeRun('UPDATE privacy_requests SET email = ? WHERE user_id = ?', anonEmail, userId);
+      const tablesToPurge = [
+        'sessions',
+        'cadet_session_locks',
+        'cadet_temporary_source_blocks',
+        'password_resets',
+        'admin_recovery_codes',
+        'user_state_snapshots',
+        'security_notifications',
+        'study_diary_entries',
+        'study_sessions',
+        'user_gamification_state',
+        'user_simulations',
+        'exam_attempts',
+        'exam_jobs',
+        'uploaded_files',
+        'student_profiles',
+        'student_study_profiles',
+        'student_goal_institutions',
+        'student_goals',
+        'student_calendar_events',
+        'student_exams',
+        'student_grades',
+        'student_report_cards',
+        'student_subject_topics',
+        'student_subjects',
+        'student_academic_periods',
+        'student_recommendations',
+        'student_ai_analyses',
+        'student_ai_usage',
+        'student_question_attempts',
+        'student_knowledge_profiles',
+        'student_revisions',
+        'student_simulations',
+        'student_flashcard_state',
+        'flashcard_reviews',
+        'flashcards',
+        'flashcard_decks',
+        'flashcard_subjects',
+        'anki_revlog',
+        'anki_cards',
+        'anki_notes',
+        'anki_templates',
+        'anki_fields',
+        'anki_notetypes',
+        'anki_decks',
+        'anki_deck_configs',
+        'anki_media',
+      ];
 
-    return true;
+      for (const table of tablesToPurge) {
+        deleteFromUserTable(table);
+      }
+
+      if (tableExists(this.db, 'privacy_requests')) {
+        this.db.prepare(
+          'UPDATE privacy_requests SET email = ?, details = NULL WHERE user_id = ? OR LOWER(email) = ?'
+        ).run(anonEmail, userId, originalEmail);
+      }
+      if (tableExists(this.db, 'consent_records')) {
+        this.db.prepare(
+          'UPDATE consent_records SET ip_hash = NULL, user_agent = NULL WHERE user_id = ?'
+        ).run(userId);
+      }
+      if (tableExists(this.db, 'activation_tokens')) {
+        this.db.prepare(
+          'UPDATE activation_tokens SET customer_email = ? WHERE used_by_user_id = ? OR LOWER(customer_email) = ?'
+        ).run(anonEmail, userId, originalEmail);
+      }
+      if (tableExists(this.db, 'refund_requests')) {
+        this.db.prepare(
+          "UPDATE refund_requests SET reason = 'Solicitação anonimizada (LGPD)' WHERE user_id = ?"
+        ).run(userId);
+      }
+      if (tableExists(this.db, 'security_deception_events')) {
+        this.db.prepare(
+          "UPDATE security_deception_events SET ip_hash = NULL, user_agent_summary = 'anonymized' WHERE user_id = ?"
+        ).run(userId);
+      }
+      if (tableExists(this.db, 'question_audit_logs')) {
+        this.db.prepare('UPDATE question_audit_logs SET user_id = NULL WHERE user_id = ?').run(userId);
+      }
+
+      return true;
+    });
   }
 
   public findAdminFiltered(options: {
@@ -310,8 +448,8 @@ export class UserRepository {
     }
 
     if (options.search) {
-      whereClauses.push('(u.username LIKE ? OR u.email LIKE ? OR u.id LIKE ? OR p.full_name LIKE ?)');
-      const pattern = `%${options.search}%`;
+      whereClauses.push("(LOWER(u.username) LIKE ? ESCAPE '\\' OR LOWER(u.email) LIKE ? ESCAPE '\\' OR LOWER(u.id) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.full_name, '')) LIKE ? ESCAPE '\\')");
+      const pattern = `%${escapeLikePattern(options.search.toLowerCase())}%`;
       params.push(pattern, pattern, pattern, pattern);
     }
 
@@ -872,7 +1010,7 @@ export class RefundRepository {
     if (order.status === 'failed' || order.status === 'cancelled' || order.status === 'charged_back') {
       return { eligible: false, reason: 'ORDER_STATUS_NOT_ELIGIBLE' };
     }
-    if (requestedAmount <= 0) {
+    if (requestedAmount <= 0 || typeof requestedAmount !== 'number' || !Number.isSafeInteger(requestedAmount)) {
       return { eligible: false, reason: 'INVALID_REFUND_AMOUNT' };
     }
 
@@ -912,12 +1050,13 @@ export class RefundRepository {
         throw new Error(`REFUND_INVARIANT_VIOLATION: ${check.reason}`);
       }
 
+      const encryptedReason = encryptField(data.reason, `refund_request:${id}:reason`);
       this.db
         .prepare(
           `INSERT INTO refund_requests (id, order_id, user_id, reason, amount, status, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'requested', ?, ?)`
         )
-        .run(id, data.orderId, data.userId ?? null, data.reason, data.amount, now, now);
+        .run(id, data.orderId, data.userId ?? null, encryptedReason, data.amount, now, now);
 
       this.db.exec('COMMIT;');
     } catch (err) {
@@ -935,10 +1074,10 @@ export class RefundRepository {
       id: row.id,
       orderId: row.order_id,
       userId: row.user_id,
-      reason: row.reason,
+      reason: decryptFieldSafe(row.reason, `refund_request:${row.id}:reason`) ?? '',
       amount: Number(row.amount),
       status: row.status as RefundRequestStatus,
-      adminNotes: row.admin_notes,
+      adminNotes: decryptFieldSafe(row.admin_notes, `refund_request:${row.id}:admin_notes`),
       reviewedByAdminId: row.reviewed_by_admin_id,
       reviewedAt: row.reviewed_at,
       processedAt: row.processed_at,
@@ -954,13 +1093,14 @@ export class RefundRepository {
     adminNotes?: string | null
   ): void {
     const now = new Date().toISOString();
+    const encryptedNotes = adminNotes ? encryptField(adminNotes, `refund_request:${id}:admin_notes`) : null;
     this.db
       .prepare(
         `UPDATE refund_requests
          SET status = ?, reviewed_by_admin_id = ?, reviewed_at = ?, admin_notes = COALESCE(?, admin_notes), updated_at = ?
          WHERE id = ?`
       )
-      .run(status, adminId, now, adminNotes ?? null, now, id);
+      .run(status, adminId, now, encryptedNotes, now, id);
   }
 }
 
@@ -989,21 +1129,22 @@ export interface SecurityMetrics {
   anomalousIps: Array<{ ip: string; failedAttempts: number }>;
 }
 
-export function sanitizeAuditPayload(value: any): any {
+export function sanitizeAuditPayload(value: any, depth: number = 0): any {
+  if (depth > 12) return '[max_depth]';
   if (value === null || value === undefined) return value;
   if (typeof value !== 'object') return value;
   if (Array.isArray(value)) {
-    return value.map(sanitizeAuditPayload);
+    return value.map((item) => sanitizeAuditPayload(item, depth + 1));
   }
 
-  const sensitivePattern = /^(password|currentpassword|newpassword|passwordhash|token|refreshtoken|accesstoken|tokenhash|sessiontoken|secret|totp|totpsecret|totp_secret|recoverycode|backupcode|recoverycodes|recovery_code|cookie|authorization|apikey|secretkey|creditcard)$/i;
+  const sensitivePattern = /^(?:password|current_?password|new_?password|password_?hash|token|refresh_?token|access_?token|token_?hash|session_?token|step_?up_?token|csrf_?token|raw_?token|secret|totp|totp_?secret|otp|recovery_?code|backup_?code|recovery_?codes|raw_?codes|reset_?code|debug_?code|code_?hash|cookie|authorization|api_?key|secret_?key|private_?key|encryption_?key|credit_?card)$/i;
 
   const sanitized: Record<string, any> = {};
   for (const [k, v] of Object.entries(value)) {
     if (sensitivePattern.test(k.trim())) {
       continue;
     }
-    sanitized[k] = sanitizeAuditPayload(v);
+    sanitized[k] = sanitizeAuditPayload(v, depth + 1);
   }
   return sanitized;
 }
@@ -1109,8 +1250,8 @@ export class AuditRepository {
     }
 
     if (options.actor) {
-      whereClauses.push('actor LIKE ?');
-      params.push(`%${options.actor}%`);
+      whereClauses.push("LOWER(actor) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(options.actor.toLowerCase())}%`);
     }
 
     if (options.actorUserId) {
@@ -1119,8 +1260,8 @@ export class AuditRepository {
     }
 
     if (options.resource) {
-      whereClauses.push('resource LIKE ?');
-      params.push(`%${options.resource}%`);
+      whereClauses.push("LOWER(resource) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(options.resource.toLowerCase())}%`);
     }
 
     if (options.targetType) {
@@ -1134,13 +1275,13 @@ export class AuditRepository {
     }
 
     if (options.ip) {
-      whereClauses.push('ip LIKE ?');
-      params.push(`%${options.ip}%`);
+      whereClauses.push("ip LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(options.ip)}%`);
     }
 
     if (options.search) {
-      whereClauses.push('(action LIKE ? OR actor LIKE ? OR resource LIKE ? OR ip LIKE ? OR user_agent LIKE ? OR target_type LIKE ? OR target_id LIKE ? OR details_json LIKE ?)');
-      const searchPattern = `%${options.search}%`;
+      whereClauses.push("(LOWER(action) LIKE ? ESCAPE '\\' OR LOWER(actor) LIKE ? ESCAPE '\\' OR LOWER(resource) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(ip, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(user_agent, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target_type, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(details_json, '')) LIKE ? ESCAPE '\\')");
+      const searchPattern = `%${escapeLikePattern(options.search.toLowerCase())}%`;
       params.push(searchPattern, searchPattern, searchPattern, searchPattern, searchPattern, searchPattern, searchPattern, searchPattern);
     }
 
@@ -1238,15 +1379,17 @@ export class AuditRepository {
   }
 
   public findEventsByUserId(userId: string, limit: number = 20): DbAuditEvent[] {
+    const safeLimit = Math.min(200, Math.max(1, Number(limit) || 20));
+    const escapedUserId = escapeLikePattern(userId);
     const rows: any[] = this.db
       .prepare(
         `SELECT id, action, actor, resource, status, ip, user_agent, user_id, details_json, created_at
          FROM audit_events
-         WHERE user_id = ? OR resource LIKE ?
+         WHERE user_id = ? OR resource LIKE ? ESCAPE '\\'
          ORDER BY created_at DESC
          LIMIT ?`
       )
-      .all(userId, `%/users/${userId}%`, limit);
+      .all(userId, `%/users/${escapedUserId}%`, safeLimit);
 
     return rows.map((row) => ({
       id: row.id,
@@ -1286,34 +1429,36 @@ export class PasswordResetRepository {
     const createdAt = now.toISOString();
     const expiresAt = new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString();
 
-    // 🛡️ Segurança: Invalida imediatamente qualquer código de recuperação anterior deste usuário
-    this.db
-      .prepare(
-        `UPDATE password_resets
-         SET is_used = TRUE, used_at = ?
-         WHERE user_id = ? AND is_used = FALSE`
-      )
-      .run(createdAt, userId);
+    return runInTransaction(this.db, () => {
+      // 🛡️ Segurança: Invalida imediatamente qualquer código de recuperação anterior deste usuário
+      this.db
+        .prepare(
+          `UPDATE password_resets
+           SET is_used = TRUE, used_at = ?
+           WHERE user_id = ? AND is_used = FALSE`
+        )
+        .run(createdAt, userId);
 
-    this.db
-      .prepare(
-        `INSERT INTO password_resets (id, user_id, code_hash, expires_at, is_used, failed_attempts, created_at)
-         VALUES (?, ?, ?, ?, FALSE, 0, ?)`
-      )
-      .run(id, userId, codeHash, expiresAt, createdAt);
+      this.db
+        .prepare(
+          `INSERT INTO password_resets (id, user_id, code_hash, expires_at, is_used, failed_attempts, created_at)
+           VALUES (?, ?, ?, ?, FALSE, 0, ?)`
+        )
+        .run(id, userId, codeHash, expiresAt, createdAt);
 
-    return {
-      code,
-      record: {
-        id,
-        userId,
-        codeHash,
-        expiresAt,
-        isUsed: false,
-        failedAttempts: 0,
-        createdAt,
-      },
-    };
+      return {
+        code,
+        record: {
+          id,
+          userId,
+          codeHash,
+          expiresAt,
+          isUsed: false,
+          failedAttempts: 0,
+          createdAt,
+        },
+      };
+    });
   }
 
   public verifyAndConsume(userId: string, code: string): boolean {
@@ -1322,44 +1467,44 @@ export class PasswordResetRepository {
     const codeHash = crypto.createHash('sha256').update(trimmed).digest('hex');
     const now = new Date().toISOString();
 
-    // 🛡️ Busca o código ativo mais recente não expirado
-    const active = this.db
-      .prepare(
-        `SELECT id, code_hash, failed_attempts
-         FROM password_resets
-         WHERE user_id = ? AND is_used = FALSE AND expires_at > ?
-         ORDER BY created_at DESC LIMIT 1`
-      )
-      .get(userId, now) as { id: string; code_hash: string; failed_attempts: number } | undefined;
+    return runInTransaction(this.db, () => {
+      // 🛡️ Busca o código ativo mais recente não expirado
+      const active = this.db
+        .prepare(
+          `SELECT id, code_hash, failed_attempts
+           FROM password_resets
+           WHERE user_id = ? AND is_used = FALSE AND expires_at > ?
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(userId, now) as { id: string; code_hash: string; failed_attempts: number } | undefined;
 
-    if (!active) return false;
+      if (!active) return false;
 
-    // Comparação em tempo constante para proteção contra timing attacks
-    const activeHashBuf = Buffer.from(active.code_hash, 'hex');
-    const inputHashBuf = Buffer.from(codeHash, 'hex');
-    const isMatch = activeHashBuf.length === inputHashBuf.length && crypto.timingSafeEqual(activeHashBuf, inputHashBuf);
+      // Comparação em tempo constante para proteção contra timing attacks
+      const activeHashBuf = Buffer.from(active.code_hash, 'hex');
+      const inputHashBuf = Buffer.from(codeHash, 'hex');
+      const isMatch = activeHashBuf.length === inputHashBuf.length && crypto.timingSafeEqual(activeHashBuf, inputHashBuf);
 
-    if (isMatch) {
+      if (isMatch) {
+        const res = this.db
+          .prepare('UPDATE password_resets SET is_used = TRUE, used_at = ? WHERE id = ? AND is_used = FALSE')
+          .run(now, active.id);
+        return Number(res.changes) > 0;
+      }
+
+      // Código incorreto: incrementa atomicamente e queima após 5 tentativas falhas
       this.db
-        .prepare('UPDATE password_resets SET is_used = TRUE, used_at = ? WHERE id = ?')
+        .prepare(
+          `UPDATE password_resets
+           SET failed_attempts = failed_attempts + 1,
+               is_used = CASE WHEN failed_attempts + 1 >= 5 THEN TRUE ELSE is_used END,
+               used_at = CASE WHEN failed_attempts + 1 >= 5 THEN ? ELSE used_at END
+           WHERE id = ? AND is_used = FALSE`
+        )
         .run(now, active.id);
-      return true;
-    }
 
-    // Código incorreto: incrementa contador de tentativas falhas.
-    // 🛡️ Queima o código de recuperação imediatamente após 5 tentativas falhas para impedir força bruta
-    const newAttempts = (active.failed_attempts || 0) + 1;
-    if (newAttempts >= 5) {
-      this.db
-        .prepare('UPDATE password_resets SET failed_attempts = ?, is_used = TRUE, used_at = ? WHERE id = ?')
-        .run(newAttempts, now, active.id);
-    } else {
-      this.db
-        .prepare('UPDATE password_resets SET failed_attempts = ? WHERE id = ?')
-        .run(newAttempts, active.id);
-    }
-
-    return false;
+      return false;
+    });
   }
 }
 
@@ -1479,6 +1624,35 @@ export class SessionRepository {
     const now = new Date().toISOString();
     const result = this.db.prepare("UPDATE sessions SET revoked_at = ? WHERE role NOT IN ('admin') AND revoked_at IS NULL").run(now);
     return Number(result.changes || 0);
+  }
+
+  public cleanupExpiredAuthRecords(retentionDays: number = 30): { sessions: number; passwordResets: number; sourceBlocks: number } {
+    const safeDays = Math.max(1, Math.min(365, Math.floor(retentionDays || 30)));
+    const cutoff = new Date(Date.now() - safeDays * 24 * 3600 * 1000).toISOString();
+    let sessions = 0;
+    let passwordResets = 0;
+    let sourceBlocks = 0;
+
+    if (tableExists(this.db, 'sessions')) {
+      const res = this.db
+        .prepare('DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)')
+        .run(cutoff, cutoff);
+      sessions = Number(res.changes || 0);
+    }
+    if (tableExists(this.db, 'password_resets')) {
+      const res = this.db
+        .prepare('DELETE FROM password_resets WHERE expires_at < ? OR (is_used = TRUE AND created_at < ?)')
+        .run(cutoff, cutoff);
+      passwordResets = Number(res.changes || 0);
+    }
+    if (tableExists(this.db, 'cadet_temporary_source_blocks')) {
+      const res = this.db
+        .prepare('DELETE FROM cadet_temporary_source_blocks WHERE locked_until < ?')
+        .run(cutoff);
+      sourceBlocks = Number(res.changes || 0);
+    }
+
+    return { sessions, passwordResets, sourceBlocks };
   }
 
   public listActiveSessions(limit: number = 50): Array<{
@@ -1616,18 +1790,20 @@ export class RecoveryCodeRepository {
       rawCodes.push(formatted);
     }
 
-    // Invalida/deleta códigos não usados anteriores do usuário
-    this.db.prepare('DELETE FROM admin_recovery_codes WHERE user_id = ? AND is_used = FALSE').run(userId);
+    runInTransaction(this.db, () => {
+      // Invalida/deleta códigos não usados anteriores do usuário
+      this.db.prepare('DELETE FROM admin_recovery_codes WHERE user_id = ? AND is_used = FALSE').run(userId);
 
-    const insertStmt = this.db.prepare(
-      `INSERT INTO admin_recovery_codes (id, user_id, code_hash, is_used, created_at)
-       VALUES (?, ?, ?, FALSE, ?)`
-    );
+      const insertStmt = this.db.prepare(
+        `INSERT INTO admin_recovery_codes (id, user_id, code_hash, is_used, created_at)
+         VALUES (?, ?, ?, FALSE, ?)`
+      );
 
-    for (const rawCode of rawCodes) {
-      const codeHash = RecoveryCodeRepository.hashCode(rawCode);
-      insertStmt.run(crypto.randomUUID(), userId, codeHash, now);
-    }
+      for (const rawCode of rawCodes) {
+        const codeHash = RecoveryCodeRepository.hashCode(rawCode);
+        insertStmt.run(crypto.randomUUID(), userId, codeHash, now);
+      }
+    });
 
     return { rawCodes, count: rawCodes.length };
   }
@@ -1931,11 +2107,12 @@ export class SecurityNotificationRepository {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
     const metadataJson = data.metadata ? JSON.stringify(data.metadata) : null;
+    const storedMetadata = metadataJson ? encryptField(metadataJson, `security_notification:${id}:metadata`) : null;
 
     this.db.prepare(`
       INSERT INTO security_notifications (id, user_id, type, title, message, is_read, metadata_json, created_at)
       VALUES (?, ?, ?, ?, ?, FALSE, ?, ?)
-    `).run(id, data.userId ?? null, data.type, data.title, data.message, metadataJson, createdAt);
+    `).run(id, data.userId ?? null, data.type, data.title, data.message, storedMetadata, createdAt);
 
     return {
       id,
@@ -2005,7 +2182,7 @@ export class SecurityNotificationRepository {
       message: r.message,
       isRead: Boolean(r.is_read),
       readAt: r.read_at ?? null,
-      metadataJson: r.metadata_json ?? null,
+      metadataJson: decryptFieldSafe(r.metadata_json, `security_notification:${r.id}:metadata`),
       createdAt: r.created_at,
     }));
 
@@ -2228,13 +2405,14 @@ export class ExamPaperRepository {
     }
 
     if (filters?.search) {
-      query += ' AND (title LIKE ? OR institution LIKE ?)';
-      params.push(`%${filters.search}%`, `%${filters.search}%`);
+      query += " AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(institution) LIKE ? ESCAPE '\\')";
+      const pattern = `%${escapeLikePattern(filters.search.toLowerCase())}%`;
+      params.push(pattern, pattern);
     }
 
     if (filters?.discipline) {
-      query += ' AND primary_disciplines_json LIKE ?';
-      params.push(`%${filters.discipline}%`);
+      query += " AND LOWER(COALESCE(primary_disciplines_json, '')) LIKE ? ESCAPE '\\'";
+      params.push(`%${escapeLikePattern(filters.discipline.toLowerCase())}%`);
     }
 
     query += ' ORDER BY created_at DESC';
@@ -2262,8 +2440,9 @@ export class ExamPaperRepository {
     const params: any[] = [];
 
     if (filters?.search) {
-      query += ' AND (title LIKE ? OR institution LIKE ?)';
-      params.push(`%${filters.search}%`, `%${filters.search}%`);
+      query += " AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(institution) LIKE ? ESCAPE '\\')";
+      const pattern = `%${escapeLikePattern(filters.search.toLowerCase())}%`;
+      params.push(pattern, pattern);
     }
 
     query += ' ORDER BY created_at DESC';
@@ -2666,7 +2845,7 @@ export class ExamJobRepository {
         );
     } catch (err: any) {
       // Em caso de chave de idempotência concorrente já inserida, recupera o registro existente
-      if (data.idempotencyKey && String(err?.message || '').includes('UNIQUE constraint failed')) {
+      if (data.idempotencyKey && /UNIQUE constraint failed|duplicate key value violates unique constraint/i.test(String(err?.message || ''))) {
         const existing = this.findByIdempotencyKey(data.idempotencyKey, data.userId);
         if (existing) return existing;
       }
@@ -2693,15 +2872,14 @@ export class ExamJobRepository {
 
   public claimNextQueued(): DbExamJob | null {
     const now = new Date().toISOString();
-    const result = this.db.prepare(`
+    const row = this.db.prepare(`
       UPDATE exam_jobs SET status = 'processing', updated_at = ?
       WHERE id = (
         SELECT id FROM exam_jobs WHERE status = 'queued'
         ORDER BY created_at ASC LIMIT 1
       ) AND status = 'queued'
-    `).run(now);
-    if (Number(result.changes) === 0) return null;
-    const row = this.db.prepare("SELECT * FROM exam_jobs WHERE status = 'processing' ORDER BY updated_at DESC LIMIT 1").get() as any;
+      RETURNING *
+    `).get(now) as any;
     return row ? this.mapJob(row) : null;
   }
 
@@ -3256,11 +3434,11 @@ export class StudySessionRepository {
           SUM(duration_seconds) as sub_seconds,
           COUNT(id) as sub_sessions
          FROM study_sessions
-         WHERE user_id = ? AND date_str LIKE ?
+         WHERE user_id = ? AND date_str LIKE ? ESCAPE '\\'
          GROUP BY date_str, subject_id, subject_name
          ORDER BY date_str ASC`
       )
-      .all(userId, `${yearMonth}-%`) as Array<{
+      .all(userId, `${escapeLikePattern(yearMonth)}-%`) as Array<{
         date_str: string;
         subject_id: string;
         subject_name: string;
@@ -3410,9 +3588,9 @@ export class StudySessionRepository {
           COALESCE(SUM(duration_seconds), 0) as total_seconds,
           COUNT(id) as total_sessions
          FROM study_sessions
-         WHERE user_id = ? AND date_str LIKE ?`
+         WHERE user_id = ? AND date_str LIKE ? ESCAPE '\\'`
       )
-      .get(userId, `${yearMonth}-%`) as any;
+      .get(userId, `${escapeLikePattern(yearMonth)}-%`) as any;
 
     const totalSeconds = row ? Number(row.total_seconds) : 0;
     const totalSessions = row ? Number(row.total_sessions) : 0;
@@ -3596,6 +3774,8 @@ export class PrivacyRequestRepository {
     const requestCode = `LGPD-REQ-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const now = new Date().toISOString();
 
+    const storedDetails = data.details ? encryptField(data.details, `privacy_request:${id}:details`) : null;
+
     this.db
       .prepare(
         `INSERT INTO privacy_requests (
@@ -3608,7 +3788,7 @@ export class PrivacyRequestRepository {
         data.userId ?? null,
         data.email.toLowerCase().trim(),
         data.requestType,
-        data.details ?? null,
+        storedDetails,
         now,
         now
       );
@@ -3658,8 +3838,8 @@ export class PrivacyRequestRepository {
       params.push(options.requestType);
     }
     if (options.search) {
-      conditions.push('(request_code LIKE ? OR email LIKE ?)');
-      const term = `%${options.search.trim()}%`;
+      conditions.push("(LOWER(request_code) LIKE ? ESCAPE '\\' OR LOWER(email) LIKE ? ESCAPE '\\')");
+      const term = `%${escapeLikePattern(options.search.trim().toLowerCase())}%`;
       params.push(term, term);
     }
 
@@ -3697,6 +3877,8 @@ export class PrivacyRequestRepository {
     const now = new Date().toISOString();
     const isCompletedOrRejected = status === 'completed' || status === 'rejected';
 
+    const encryptedAdminNotes = adminNotes ? encryptField(adminNotes, `privacy_request:${id}:admin_notes`) : null;
+
     this.db
       .prepare(
         `UPDATE privacy_requests
@@ -3708,7 +3890,7 @@ export class PrivacyRequestRepository {
       )
       .run(
         status,
-        adminNotes ?? null,
+        encryptedAdminNotes,
         adminUserId,
         isCompletedOrRejected ? 1 : 0,
         now,
@@ -3727,8 +3909,8 @@ export class PrivacyRequestRepository {
       email: row.email,
       requestType: row.request_type as PrivacyRequestType,
       status: row.status as PrivacyRequestStatus,
-      details: row.details,
-      adminNotes: row.admin_notes,
+      details: decryptFieldSafe(row.details, `privacy_request:${row.id}:details`),
+      adminNotes: decryptFieldSafe(row.admin_notes, `privacy_request:${row.id}:admin_notes`),
       processedByUserId: row.processed_by_user_id,
       createdAt: row.created_at,
       processedAt: row.processed_at,
@@ -3824,8 +4006,8 @@ export class HoneypotRepository {
       params.push(filters.endDate);
     }
     if (filters.search) {
-      conditions.push('(request_path LIKE ? OR honeypot_id LIKE ? OR action_taken LIKE ?)');
-      const term = `%${filters.search}%`;
+      conditions.push("(LOWER(request_path) LIKE ? ESCAPE '\\' OR LOWER(honeypot_id) LIKE ? ESCAPE '\\' OR LOWER(action_taken) LIKE ? ESCAPE '\\')");
+      const term = `%${escapeLikePattern(filters.search.toLowerCase())}%`;
       params.push(term, term, term);
     }
 
@@ -3960,16 +4142,7 @@ export class FlashcardRepository {
   constructor(private db: DatabaseSync | any) {}
 
   private hasTable(tableName: string): boolean {
-    try {
-      const isPostgres = Boolean((this.db as any)?.isPostgres);
-      const query = isPostgres
-        ? `SELECT count(*) as cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?`
-        : `SELECT count(*) as cnt FROM sqlite_master WHERE type='table' AND name = ?`;
-      const row = this.db.prepare(query).get(tableName) as any;
-      return Number(row?.cnt || 0) > 0;
-    } catch {
-      return false;
-    }
+    return tableExists(this.db, tableName);
   }
 
   // ==========================================
@@ -4328,7 +4501,7 @@ export class FlashcardRepository {
 
       this.db.exec('COMMIT;');
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
 
@@ -4372,8 +4545,9 @@ export class FlashcardRepository {
       params.push(today);
     }
     if (filters?.search) {
-      where += ` AND (c.front LIKE ? OR c.back LIKE ?)`;
-      params.push(`%${filters.search}%`, `%${filters.search}%`);
+      where += ` AND (LOWER(c.front) LIKE ? ESCAPE '\\' OR LOWER(c.back) LIKE ? ESCAPE '\\')`;
+      const term = `%${escapeLikePattern(filters.search.toLowerCase())}%`;
+      params.push(term, term);
     }
 
     const countRow = this.db.prepare(`
@@ -4573,7 +4747,7 @@ export class FlashcardRepository {
       this.db.exec('COMMIT;');
       return resChanges > 0 || ankiChanges > 0;
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
   }
@@ -4586,133 +4760,134 @@ export class FlashcardRepository {
     card: DbFlashcard;
     review: DbFlashcardReview;
   } {
-    const card = this.getCard(userId, cardId);
-    if (!card) throw new Error('FLASHCARD_NOT_FOUND');
+    return runInTransaction(this.db, () => {
+      const card = this.getCard(userId, cardId);
+      if (!card) throw new Error('FLASHCARD_NOT_FOUND');
 
-    const previousInterval = card.intervalDays;
-    const previousEaseFactor = card.easeFactor;
+      const previousInterval = card.intervalDays;
+      const previousEaseFactor = card.easeFactor;
 
-    let newInterval: number;
-    let newEaseFactor = previousEaseFactor;
-    let newLapses = card.lapses;
-    let newStatus: FlashcardStatus = card.status;
-    let newReviewCount = card.reviewCount + 1;
+      let newInterval: number;
+      let newEaseFactor = previousEaseFactor;
+      let newLapses = card.lapses;
+      let newStatus: FlashcardStatus = card.status;
+      let newReviewCount = card.reviewCount + 1;
 
-    if (rating === 1) {
-      // Errei: lapse, reseta intervalo, diminui facilidade
-      newLapses += 1;
-      newInterval = 0; // Para revisão imediata / mesmo dia
-      newEaseFactor = Math.max(1.3, previousEaseFactor - 0.20);
-      newStatus = 'learning';
-    } else if (rating === 2) {
-      // Difícil: pequeno incremento, diminui levemente facilidade
-      if (previousInterval === 0) {
-        newInterval = 1;
+      if (rating === 1) {
+        // Errei: lapse, reseta intervalo, diminui facilidade
+        newLapses += 1;
+        newInterval = 0; // Para revisão imediata / mesmo dia
+        newEaseFactor = Math.max(1.3, previousEaseFactor - 0.20);
+        newStatus = 'learning';
+      } else if (rating === 2) {
+        // Difícil: pequeno incremento, diminui levemente facilidade
+        if (previousInterval === 0) {
+          newInterval = 1;
+        } else {
+          newInterval = Math.max(1, Math.round(previousInterval * 1.2));
+        }
+        newEaseFactor = Math.max(1.3, previousEaseFactor - 0.15);
+        newStatus = 'review';
+      } else if (rating === 3) {
+        // Bom: progressão normal do SM-2
+        if (previousInterval === 0) {
+          newInterval = 1;
+        } else if (previousInterval === 1) {
+          newInterval = 3;
+        } else {
+          newInterval = Math.round(previousInterval * previousEaseFactor);
+        }
+        newStatus = newInterval >= 21 ? 'mastered' : 'review';
       } else {
-        newInterval = Math.max(1, Math.round(previousInterval * 1.2));
+        // Fácil: grande incremento, aumenta facilidade
+        if (previousInterval === 0) {
+          newInterval = 4;
+        } else if (previousInterval === 1) {
+          newInterval = 6;
+        } else {
+          newInterval = Math.round(previousInterval * previousEaseFactor * 1.3);
+        }
+        newEaseFactor = Math.min(3.0, previousEaseFactor + 0.15);
+        newStatus = newInterval >= 21 ? 'mastered' : 'review';
       }
-      newEaseFactor = Math.max(1.3, previousEaseFactor - 0.15);
-      newStatus = 'review';
-    } else if (rating === 3) {
-      // Bom: progressão normal do SM-2
-      if (previousInterval === 0) {
-        newInterval = 1;
-      } else if (previousInterval === 1) {
-        newInterval = 3;
-      } else {
-        newInterval = Math.round(previousInterval * previousEaseFactor);
-      }
-      newStatus = newInterval >= 21 ? 'mastered' : 'review';
-    } else {
-      // Fácil: grande incremento, aumenta facilidade
-      if (previousInterval === 0) {
-        newInterval = 4;
-      } else if (previousInterval === 1) {
-        newInterval = 6;
-      } else {
-        newInterval = Math.round(previousInterval * previousEaseFactor * 1.3);
-      }
-      newEaseFactor = Math.min(3.0, previousEaseFactor + 0.15);
-      newStatus = newInterval >= 21 ? 'mastered' : 'review';
-    }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
+      const now = new Date();
+      const nowIso = now.toISOString();
 
-    const targetDate = new Date();
-    targetDate.setDate(targetDate.getDate() + Math.max(0, newInterval));
-    const nextReviewAt = targetDate.toISOString().split('T')[0];
+      const targetDate = new Date();
+      targetDate.setDate(targetDate.getDate() + Math.max(0, newInterval));
+      const nextReviewAt = targetDate.toISOString().split('T')[0];
 
-    const reviewId = crypto.randomUUID();
+      const reviewId = crypto.randomUUID();
 
-    // Transação para consistência
-    this.db.prepare(`
-      UPDATE flashcards
-      SET 
-        interval_days = ?,
-        ease_factor = ?,
-        review_count = ?,
-        lapses = ?,
-        status = ?,
-        last_reviewed_at = ?,
-        next_review_at = ?,
-        updated_at = ?
-      WHERE user_id = ? AND id = ?
-    `).run(
-      newInterval,
-      newEaseFactor,
-      newReviewCount,
-      newLapses,
-      newStatus,
-      nowIso,
-      nextReviewAt,
-      nowIso,
-      userId,
-      cardId
-    );
+      this.db.prepare(`
+        UPDATE flashcards
+        SET 
+          interval_days = ?,
+          ease_factor = ?,
+          review_count = ?,
+          lapses = ?,
+          status = ?,
+          last_reviewed_at = ?,
+          next_review_at = ?,
+          updated_at = ?
+        WHERE user_id = ? AND id = ?
+      `).run(
+        newInterval,
+        newEaseFactor,
+        newReviewCount,
+        newLapses,
+        newStatus,
+        nowIso,
+        nextReviewAt,
+        nowIso,
+        userId,
+        cardId
+      );
 
-    this.db.prepare(`
-      INSERT INTO flashcard_reviews (
-        id, user_id, flashcard_id, rating, reviewed_at,
-        previous_interval, new_interval, previous_ease_factor, new_ease_factor
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      reviewId,
-      userId,
-      cardId,
-      rating,
-      nowIso,
-      previousInterval,
-      newInterval,
-      previousEaseFactor,
-      newEaseFactor
-    );
+      this.db.prepare(`
+        INSERT INTO flashcard_reviews (
+          id, user_id, flashcard_id, rating, reviewed_at,
+          previous_interval, new_interval, previous_ease_factor, new_ease_factor
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        reviewId,
+        userId,
+        cardId,
+        rating,
+        nowIso,
+        previousInterval,
+        newInterval,
+        previousEaseFactor,
+        newEaseFactor
+      );
 
-    const updatedCard: DbFlashcard = {
-      ...card,
-      intervalDays: newInterval,
-      easeFactor: newEaseFactor,
-      reviewCount: newReviewCount,
-      lapses: newLapses,
-      status: newStatus,
-      lastReviewedAt: nowIso,
-      nextReviewAt,
-      updatedAt: nowIso,
-    };
+      const updatedCard: DbFlashcard = {
+        ...card,
+        intervalDays: newInterval,
+        easeFactor: newEaseFactor,
+        reviewCount: newReviewCount,
+        lapses: newLapses,
+        status: newStatus,
+        lastReviewedAt: nowIso,
+        nextReviewAt,
+        updatedAt: nowIso,
+      };
 
-    const reviewRecord: DbFlashcardReview = {
-      id: reviewId,
-      userId,
-      flashcardId: cardId,
-      rating,
-      reviewedAt: nowIso,
-      previousInterval,
-      newInterval,
-      previousEaseFactor,
-      newEaseFactor,
-    };
+      const reviewRecord: DbFlashcardReview = {
+        id: reviewId,
+        userId,
+        flashcardId: cardId,
+        rating,
+        reviewedAt: nowIso,
+        previousInterval,
+        newInterval,
+        previousEaseFactor,
+        newEaseFactor,
+      };
 
-    return { card: updatedCard, review: reviewRecord };
+      return { card: updatedCard, review: reviewRecord };
+    });
   }
 
   public getStudyQueue(userId: string, deckId: string, limit = 50): DbFlashcard[] {
@@ -4998,7 +5173,7 @@ export class FlashcardRepository {
       if (!subjectId) {
         // Verifica se disciplina com esse nome já existe
         const existingSub = this.db.prepare(`
-          SELECT id FROM flashcard_subjects WHERE user_id = ? AND name = ? COLLATE NOCASE
+          SELECT id FROM flashcard_subjects WHERE user_id = ? AND LOWER(name) = LOWER(?)
         `).get(userId, subjectName) as any;
 
         if (existingSub) {
@@ -5016,7 +5191,7 @@ export class FlashcardRepository {
       // Verifica se o deck já existe
       const deckName = String(d.title || d.name || 'Baralho sem título').trim();
       const existingDeck = this.db.prepare(`
-        SELECT id FROM flashcard_decks WHERE user_id = ? AND (id = ? OR (subject_id = ? AND name = ? COLLATE NOCASE))
+        SELECT id FROM flashcard_decks WHERE user_id = ? AND (id = ? OR (subject_id = ? AND LOWER(name) = LOWER(?)))
       `).get(userId, d.id, subjectId, deckName) as any;
 
       let targetDeckId = existingDeck ? existingDeck.id : d.id;

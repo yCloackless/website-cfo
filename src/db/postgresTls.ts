@@ -17,11 +17,15 @@ export function postgresConnectionOptions(databaseUrl: string, env: NodeJS.Proce
     parsed.hostname.endsWith('.supabase.com')
   );
   if (requiresTls) {
-    // pg reparses sslmode after merging options and drops the explicit SSL CA.
+    // pg reparses sslmode/ssl after merging options and drops the explicit SSL CA.
     parsed.searchParams.delete('sslmode');
+    parsed.searchParams.delete('ssl');
   }
+  const normalizedCa = env.DATABASE_SSL_CA?.includes('BEGIN CERTIFICATE')
+    ? env.DATABASE_SSL_CA.replace(/\\n/g, '\n')
+    : env.DATABASE_SSL_CA;
   return {
     connectionString: parsed.toString(),
-    ...(requiresTls ? { ssl: { rejectUnauthorized: true as const, ...(env.DATABASE_SSL_CA ? { ca: env.DATABASE_SSL_CA } : {}) } } : {}),
+    ...(requiresTls ? { ssl: { rejectUnauthorized: true as const, ...(normalizedCa ? { ca: normalizedCa } : {}) } } : {}),
   };
 }

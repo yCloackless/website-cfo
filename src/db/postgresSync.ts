@@ -39,6 +39,8 @@ const normalize = (sql) => {
   return normalized;
 };
 
+const redactPgError = (err) => String((err && err.message) || err).replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[redacted]');
+
 // Inicialização com teste de conectividade e circuit breaker
 (async () => {
   let attempts = 0;
@@ -52,7 +54,7 @@ const normalize = (sql) => {
     } catch (err) {
       attempts++;
       if (attempts >= 3) {
-        fatalError = String(err.message || err);
+        fatalError = redactPgError(err);
         if (ioPort) {
           while (pending.length) {
             const msg = pending.shift();
@@ -66,7 +68,7 @@ const normalize = (sql) => {
     }
   }
 })().catch((err) => {
-  fatalError = String(err.message || err);
+  fatalError = redactPgError(err);
   if (ioPort) {
     while (pending.length) {
       const msg = pending.shift();
@@ -144,7 +146,7 @@ async function handleInternal(message) {
     const last = Array.isArray(result) ? result[result.length - 1] : result;
     done(message, { rows: last.rows || [], rowCount: last.rowCount || 0, command: last.command });
   } catch (err) {
-    done(message, { error: String(err.message || err).replace(/postgresql[^ ]*/gi, '[redacted]') });
+    done(message, { error: redactPgError(err) });
   }
 }
 
@@ -178,7 +180,9 @@ parentPort.on('message', (message) => {
 
 export function postgresParams(sql: string, params: unknown[]): { text: string; values: unknown[] } {
   let index = 0;
-  const text = sql.replace(/\?/g, () => `$${++index}`);
+  const text = sql.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*[\s\S]*?\*\/|\?/g, (token) => {
+    return token === '?' ? `$${++index}` : token;
+  });
   const values = [...params];
   return { text, values };
 }

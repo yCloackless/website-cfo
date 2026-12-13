@@ -176,6 +176,9 @@ export class AuthService {
         details: { email: supportEmail, role: 'support' },
       });
     }
+
+    // Hygiene: prune expired auth/lock records older than 30 days on startup
+    this.sessionRepo.cleanupExpiredAuthRecords(30);
   }
 
   /**
@@ -268,8 +271,11 @@ export class AuthService {
     // 0. Verifica se o IP possui um bloqueio temporário de origem de 5 horas
     const user = this.findUserByIdentifier(cleanId);
     if (!user) {
-      // Timing attack protection: perform dummy bcrypt check to prevent user enumeration
+      // Timing attack protection: perform dummy bcrypt check(s) to prevent user enumeration
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+      if (password.trim() !== password) {
+        await bcrypt.compare(password.trim(), DUMMY_PASSWORD_HASH);
+      }
       this.auditRepo.log({
         action: 'LOGIN_FAILED',
         actor: cleanId,
@@ -434,7 +440,9 @@ export class AuthService {
             },
           });
 
-          // Dispara evento realtime via Server-Sent Events (SSE)
+          db.exec('COMMIT;');
+
+          // Dispara evento realtime via Server-Sent Events (SSE) após commit
           adminRealtimeHub.publish('SECURITY_ALERT', {
             action: 'CADET_SECURITY_ALERT',
             userId: user.id,
@@ -446,7 +454,6 @@ export class AuthService {
             timestamp: nowIso,
           });
 
-          db.exec('COMMIT;');
           return {
             success: false,
             code: 'CADET_SESSION_LOCKED',
@@ -465,7 +472,6 @@ export class AuthService {
         });
 
         this.cadetLockRepo.setLock(user.id, session.id, null);
-        void setCadetLockInRedis(user.id, session.id);
 
         this.auditRepo.log({
           action: 'CADET_LOGIN_SUCCESS',
@@ -492,6 +498,7 @@ export class AuthService {
         });
 
         db.exec('COMMIT;');
+        void setCadetLockInRedis(user.id, session.id);
 
         return {
           success: true,
@@ -505,7 +512,7 @@ export class AuthService {
           },
         };
       } catch (err) {
-        db.exec('ROLLBACK;');
+        try { db.exec('ROLLBACK;'); } catch {}
         throw err;
       }
     }
@@ -724,9 +731,11 @@ export class AuthService {
     }
 
     const newHash = await bcrypt.hash(newPassword, 12);
-    this.userRepo.updatePasswordHash(user.id, newHash);
-    // Invalidate all active sessions for security
-    this.sessionRepo.revokeAllUserSessions(user.id);
+    this.dbService.transaction(() => {
+      this.userRepo.updatePasswordHash(user.id, newHash);
+      // Invalidate all active sessions for security
+      this.sessionRepo.revokeAllUserSessions(user.id);
+    });
 
     this.auditRepo.log({
       action: 'PASSWORD_RESET_SUCCESS',
@@ -750,6 +759,9 @@ export class AuthService {
   ): Promise<{ success: boolean; message: string }> {
     const user = this.userRepo.findById(userId);
     if (!user) return { success: false, message: 'Usuário não encontrado.' };
+    if (user.status !== 'active') {
+      return { success: false, message: 'Conta desativada ou com acesso suspenso.' };
+    }
 
     if (typeof currentPass !== 'string' || typeof newPass !== 'string' || currentPass.length > 128) {
       return { success: false, message: 'Informe a senha atual e a nova senha.' };
@@ -765,8 +777,10 @@ export class AuthService {
     }
 
     const newHash = await bcrypt.hash(newPass, 12);
-    this.userRepo.updatePasswordHash(userId, newHash);
-    this.sessionRepo.revokeAllUserSessions(userId);
+    this.dbService.transaction(() => {
+      this.userRepo.updatePasswordHash(userId, newHash);
+      this.sessionRepo.revokeAllUserSessions(userId);
+    });
     this.auditRepo.log({
       action: 'PASSWORD_CHANGED',
       actor: user.username,
@@ -797,6 +811,9 @@ export class AuthService {
 
     const user = this.userRepo.findById(userId);
     if (!user) return { success: false, message: 'Usuário não encontrado.' };
+    if (user.status !== 'active') {
+      return { success: false, message: 'Conta desativada ou com acesso suspenso.' };
+    }
 
     if (typeof currentPassword !== 'string' || !currentPassword || currentPassword.length > 128) {
       return { success: false, message: 'A senha atual é obrigatória para confirmar a alteração do e-mail.' };
