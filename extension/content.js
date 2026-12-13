@@ -123,11 +123,29 @@
   }
 
   let lastTokenSyncTime = 0;
+  let hadActiveWebSession = false;
+  try {
+    hadActiveWebSession = Boolean(window.localStorage.getItem('cfo_terminal_session'));
+  } catch {
+    hadActiveWebSession = false;
+  }
+
+  function clearAuthSession() {
+    if (!isAllowedAuthOrigin()) return;
+    hadActiveWebSession = false;
+    lastTokenSyncTime = 0;
+    sendToBackground({
+      type: 'AUTH_SESSION_CLEAR',
+      payload: { serverUrl: window.location.origin },
+    });
+  }
+
   function syncAuthToken(force = false) {
     if (!isAllowedAuthOrigin()) return;
     try {
       const session = window.localStorage.getItem('cfo_terminal_session');
       if (typeof session === 'string' && session.trim() && session !== 'cookie' && !/[\s\r\n\0]/.test(session.trim())) {
+        hadActiveWebSession = true;
         sendToBackground({
           type: 'AUTH_SESSION_UPDATE',
           payload: {
@@ -138,6 +156,15 @@
         return;
       }
 
+      if (!session && hadActiveWebSession) {
+        clearAuthSession();
+        return;
+      }
+
+      if (session === 'cookie') {
+        hadActiveWebSession = true;
+      }
+
       // Evita requisições repetidas ao endpoint caso tenha sincronizado há menos de 30 segundos
       const now = Date.now();
       if (!force && now - lastTokenSyncTime < 30000) {
@@ -146,10 +173,17 @@
 
       // Se for sessão via cookie, obtém a chave de extensão através da rota autenticada
       fetch('/api/user/extension-token', { credentials: 'include' })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => {
+          if (res.status === 401 && hadActiveWebSession) {
+            clearAuthSession();
+            return null;
+          }
+          return res.ok ? res.json() : null;
+        })
         .then((data) => {
           const nextToken = typeof data?.token === 'string' ? data.token.trim() : '';
           if (nextToken && nextToken !== 'cookie' && !/[\s\r\n\0]/.test(nextToken)) {
+            hadActiveWebSession = true;
             lastTokenSyncTime = Date.now();
             sendToBackground({
               type: 'AUTH_SESSION_UPDATE',
@@ -186,6 +220,17 @@
 
     if (event.data.source === 'cfo-web' && event.data.type === 'AUTH_SESSION_SYNC') {
       syncAuthToken();
+    }
+
+    if (event.data.source === 'cfo-web' && event.data.type === 'AUTH_SESSION_CLEAR') {
+      clearAuthSession();
+    }
+  });
+
+  window.addEventListener('storage', (event) => {
+    if (!isAllowedAuthOrigin()) return;
+    if ((event.key === 'cfo_terminal_session' || event.key === null) && !event.newValue) {
+      clearAuthSession();
     }
   });
 

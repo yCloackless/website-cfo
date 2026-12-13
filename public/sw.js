@@ -59,7 +59,7 @@ self.addEventListener('activate', (event) => {
 
 function isCacheableResponse(response) {
   if (!response || response.status !== 200) return false;
-  if (response.type !== 'basic' && response.type !== 'cors') return false;
+  if (response.type !== 'basic') return false;
   if (response.headers.has('set-cookie')) return false;
   const cc = (response.headers.get('cache-control') || '').toLowerCase();
   if (cc.includes('private') || cc.includes('no-store')) return false;
@@ -86,18 +86,12 @@ self.addEventListener('fetch', (event) => {
     return; // Passa direto para a rede sem tocar em cache
   }
 
-  const isAllowedOrigin =
-    url.origin === self.location.origin ||
-    url.origin === 'https://fonts.googleapis.com' ||
-    url.origin === 'https://fonts.gstatic.com';
-  if (!isAllowedOrigin) {
+  if (url.origin !== self.location.origin) {
     return;
   }
 
-  // 2. CACHE FIRST / STALE-WHILE-REVALIDATE: Fontes Google, Imagens e Assets com Hash
+  // 2. CACHE FIRST / STALE-WHILE-REVALIDATE: Imagens e Assets com Hash
   const isStaticAsset =
-    url.origin === 'https://fonts.googleapis.com' ||
-    url.origin === 'https://fonts.gstatic.com' ||
     url.pathname.startsWith('/assets/') ||
     url.pathname.match(/\.(png|jpg|jpeg|webp|svg|woff2?|ttf|eot)$/i);
 

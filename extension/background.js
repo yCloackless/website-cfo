@@ -418,6 +418,22 @@ function applyAuthSessionUpdate(payload) {
   }
 }
 
+function clearAuthSession(payload) {
+  const origin = normalizeAllowedServerUrl(payload?.serverUrl);
+  chrome.storage.local.get([STORAGE_KEYS.SETTINGS], (res) => {
+    const prevSettings = res[STORAGE_KEYS.SETTINGS] || {};
+    const prevOrigin = normalizeAllowedServerUrl(prevSettings.serverUrl);
+    if (origin && prevOrigin && origin !== prevOrigin) return;
+    if (!prevSettings.token) return;
+    chrome.storage.local.set({
+      [STORAGE_KEYS.SETTINGS]: {
+        ...prevSettings,
+        token: '',
+      },
+    });
+  });
+}
+
 let isPolling = false;
 function isTrustedExtensionSender(sender) {
   if (!sender) return false;
@@ -573,6 +589,10 @@ chrome.runtime.onConnect.addListener((port) => {
         if (isTrustedExtensionSender(port.sender)) {
           applyAuthSessionUpdate(msg.payload);
         }
+      } else if (msg.type === 'AUTH_SESSION_CLEAR') {
+        if (isTrustedExtensionSender(port.sender)) {
+          clearAuthSession(msg.payload);
+        }
       }
     });
   }
@@ -617,6 +637,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (type === 'AUTH_SESSION_UPDATE') {
     if (isTrustedExtensionSender(sender)) {
       applyAuthSessionUpdate(payload);
+      sendResponse({ success: true });
+    } else {
+      sendResponse({ success: false, error: 'UNTRUSTED_ORIGIN' });
+    }
+    return true;
+  }
+
+  if (type === 'AUTH_SESSION_CLEAR') {
+    if (isTrustedExtensionSender(sender)) {
+      clearAuthSession(payload);
       sendResponse({ success: true });
     } else {
       sendResponse({ success: false, error: 'UNTRUSTED_ORIGIN' });

@@ -116,6 +116,21 @@ test('SWARM-EXT-01: background.js rejects untrusted runtime messages, bridge por
   // Null/non-object message does not crash listener
   const nullRes = await h.sendMessage(null, { id: 'ext-id-trusted' });
   assert.equal(nullRes, undefined);
+
+  // AUTH_SESSION_CLEAR from untrusted origin is rejected; from trusted origin clears token
+  const badClear: any = await h.sendMessage(
+    { type: 'AUTH_SESSION_CLEAR', payload: { serverUrl: 'http://localhost:3000' } },
+    { id: 'ext-id-trusted', url: 'https://evil.example/', tab: { id: 1, url: 'https://evil.example/' } }
+  );
+  assert.equal(badClear?.error, 'UNTRUSTED_ORIGIN');
+  assert.equal(h.storage.cfo_ext_settings.token, 'valid-token');
+
+  const okClear: any = await h.sendMessage(
+    { type: 'AUTH_SESSION_CLEAR', payload: { serverUrl: 'http://localhost:3000' } },
+    { id: 'ext-id-trusted', url: 'http://localhost:3000/', tab: { id: 2, url: 'http://localhost:3000/' } }
+  );
+  assert.equal(okClear?.success, true);
+  assert.equal(h.storage.cfo_ext_settings.token, '');
 });
 
 test('SWARM-EXT-02: background.js authenticated fetches disable redirects, cache, and ambient cookies', async () => {
@@ -185,6 +200,15 @@ test('SWARM-EXT-03: content.js ignores postMessage with mismatched or null origi
     data: { source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { status: 'RUNNING' } },
   });
   assert.equal(portMessages.filter((m) => m.type === 'WEB_TIMER_UPDATE').length, 1);
+
+  // Storage logout event triggers AUTH_SESSION_CLEAR
+  windowListeners.storage({ key: 'cfo_terminal_session', oldValue: 'cookie', newValue: null });
+  windowListeners.message({
+    source: context.window,
+    origin: 'https://cfo-oficial-agorasim.onrender.com',
+    data: { source: 'cfo-web', type: 'AUTH_SESSION_CLEAR' },
+  });
+  assert.equal(portMessages.filter((m) => m.type === 'AUTH_SESSION_CLEAR').length, 2);
 });
 
 test('SWARM-EXT-04: public/sw.js never caches /API/, /uploads/, /backups/, /sw.js, Authorization, or private/no-store responses', async () => {
@@ -247,7 +271,19 @@ test('SWARM-EXT-04: public/sw.js never caches /API/, /uploads/, /backups/, /sw.j
   assert.equal(await dispatchFetch('https://cfo-oficial-agorasim.onrender.com/sw.js'), false);
   assert.equal(await dispatchFetch('https://cfo-oficial-agorasim.onrender.com/some-data', { authorization: 'Bearer secret' }), false);
 
-  // Responses with Cache-Control: private or no-store or Set-Cookie must never be written to CacheStorage
+  // Third-party font origins must bypass SW completely
+  assert.equal(await dispatchFetch('https://fonts.googleapis.com/css2?family=Inter'), false);
+  assert.equal(await dispatchFetch('https://fonts.gstatic.com/s/inter/v1/font.woff2'), false);
+
+  // Responses with non-basic type (e.g. cors), private, no-store, or Set-Cookie must never be written to CacheStorage
+  nextResponse = {
+    status: 200,
+    type: 'cors',
+    headers: new Map(),
+    clone() { return this; },
+  };
+  await dispatchFetch('https://cfo-oficial-agorasim.onrender.com/assets/logo.png');
+
   nextResponse = {
     status: 200,
     type: 'basic',
