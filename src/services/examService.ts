@@ -30,10 +30,12 @@ import {
 import { getDb } from '../db/database';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createCanvas } from '@napi-rs/canvas';
+import { decompressPdfBuffer } from './exam/examPdfStorage';
 
 const execFileAsync = promisify(execFile);
 
@@ -190,27 +192,48 @@ export class ExamService {
       }
       fs.mkdirSync(outputDir, { recursive: true });
 
-      const { stdout } = await execFileAsync('python', [
-        scriptPath,
-        'detect-and-crop',
-        '--pdf',
-        pdfPath,
-        '--output-dir',
-        outputDir,
-        '--dpi',
-        String(dpi),
-      ], {
-        maxBuffer: 50 * 1024 * 1024,
-        timeout: 180000,
-        env: safePythonEnvironment(),
-      });
+      const { pathForPython, cleanupTemp } = this.preparePdfPathForPython(pdfPath);
+      try {
+        const { stdout } = await execFileAsync('python', [
+          scriptPath,
+          'detect-and-crop',
+          '--pdf',
+          pathForPython,
+          '--output-dir',
+          outputDir,
+          '--dpi',
+          String(dpi),
+        ], {
+          maxBuffer: 50 * 1024 * 1024,
+          timeout: 180000,
+          env: safePythonEnvironment(),
+        });
 
-      const parsed = JSON.parse(stdout);
-      return parsed;
+        const parsed = JSON.parse(stdout);
+        return parsed;
+      } finally {
+        cleanupTemp();
+      }
     } catch (err: any) {
       console.warn('[Deterministic Python Detector Warning]', { name: err?.name || 'Error', code: err?.code });
       return null;
     }
+  }
+
+  private preparePdfPathForPython(storagePath: string): { pathForPython: string; cleanupTemp: () => void } {
+    const raw = fs.readFileSync(storagePath);
+    if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
+      const decompressed = decompressPdfBuffer(raw);
+      const tmpPath = path.join(os.tmpdir(), `exam-py-${crypto.randomUUID()}.pdf`);
+      fs.writeFileSync(tmpPath, decompressed, { mode: 0o600 });
+      return {
+        pathForPython: tmpPath,
+        cleanupTemp: () => {
+          try { fs.unlinkSync(tmpPath); } catch {}
+        },
+      };
+    }
+    return { pathForPython: storagePath, cleanupTemp: () => {} };
   }
 
   /**
@@ -270,7 +293,7 @@ export class ExamService {
         const file = this.fileRepo.findById(params.fileId);
         if (file && fs.existsSync(file.storagePath)) {
           try {
-            const rawBuffer = fs.readFileSync(file.storagePath);
+            const rawBuffer = decompressPdfBuffer(fs.readFileSync(file.storagePath));
             if (file.mimeType === 'application/pdf') {
               pdfPageTexts = await this.extractPdfPageTexts(rawBuffer);
             }
@@ -304,12 +327,13 @@ export class ExamService {
       const sourceFile = this.fileRepo.findById(params.fileId);
       if (sourceFile?.mimeType === 'application/pdf' && fs.existsSync(sourceFile.storagePath)) {
         try {
-          if (pdfPageTexts.length === 0) pdfPageTexts = await this.extractPdfPageTexts(fs.readFileSync(sourceFile.storagePath));
+          const pdfBuf = decompressPdfBuffer(fs.readFileSync(sourceFile.storagePath));
+          if (pdfPageTexts.length === 0) pdfPageTexts = await this.extractPdfPageTexts(pdfBuf);
           extractedQuestions = extractedQuestions.map((question) => ({
             ...question,
             pageNumber: question.pageNumber || this.findQuestionPage(question.questionNumber, pdfPageTexts),
           }));
-          const pageImages = await this.renderQuestionPages(fs.readFileSync(sourceFile.storagePath), extractedQuestions);
+          const pageImages = await this.renderQuestionPages(pdfBuf, extractedQuestions);
           extractedQuestions = extractedQuestions.map((question) => ({ ...question, images: question.pageNumber ? pageImages.get(question.pageNumber) || question.images : question.images }));
         } catch (err) { console.warn('[PDF Page Render Warning]:', err); }
       }
@@ -433,10 +457,14 @@ export class ExamService {
       return { success: false, error: 'FILE_NOT_FOUND_ON_DISK' };
     }
 
+    const safePageNum = Math.trunc(Number(pageNumber));
+    if (!Number.isInteger(safePageNum) || safePageNum < 1 || safePageNum > 1000) {
+      return { success: false, error: 'INVALID_PAGE_NUMBER' };
+    }
+
     const scriptPath = path.resolve(process.cwd(), 'scripts', 'pdf_question_detector.py');
     const cropsRoot = path.resolve(process.cwd(), 'data', 'exam_crops');
     const safeExamId = path.basename(examId).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const safePageNum = Math.max(1, Math.trunc(Number(pageNumber)));
     const outDir = path.resolve(cropsRoot, `preview_${safeExamId}`);
     if (!outDir.startsWith(cropsRoot + path.sep)) {
       return { success: false, error: 'INVALID_EXAM_PATH' };
@@ -444,14 +472,15 @@ export class ExamService {
     fs.mkdirSync(outDir, { recursive: true });
     const outFile = path.join(outDir, `page_${safePageNum}.webp`);
 
+    const { pathForPython, cleanupTemp } = this.preparePdfPathForPython(file.storagePath);
     try {
       const { stdout } = await execFileAsync('python', [
         scriptPath,
         'render-page',
         '--pdf',
-        file.storagePath,
+        pathForPython,
         '--page',
-        String(pageNumber),
+        String(safePageNum),
         '--output-file',
         outFile,
         '--dpi',
@@ -463,9 +492,14 @@ export class ExamService {
       });
 
       const parsed = JSON.parse(stdout);
+      if (parsed && typeof parsed === 'object' && !parsed.imagePath && parsed.filePath) {
+        parsed.imagePath = parsed.filePath;
+      }
       return parsed;
     } catch (err: any) {
       return { success: false, error: 'FAILED_TO_RENDER_PAGE' };
+    } finally {
+      cleanupTemp();
     }
   }
 
@@ -497,7 +531,19 @@ export class ExamService {
     }
 
     // 2. Validações Geométricas Estritas
-    if (params.page < 1 || params.x < 0 || params.y < 0 || params.width <= 0 || params.height <= 0) {
+    if (
+      !Number.isInteger(params.page) ||
+      params.page < 1 ||
+      params.page > 1000 ||
+      !Number.isFinite(params.x) ||
+      !Number.isFinite(params.y) ||
+      !Number.isFinite(params.width) ||
+      !Number.isFinite(params.height) ||
+      params.x < 0 ||
+      params.y < 0 ||
+      params.width <= 0 ||
+      params.height <= 0
+    ) {
       throw new Error('INVALID_BOUNDING_BOX_DIMENSIONS');
     }
 
@@ -512,30 +558,37 @@ export class ExamService {
     const outputFilePath = path.join(cropDir, outputFileName);
 
     const scriptPath = path.resolve(process.cwd(), 'scripts', 'pdf_question_detector.py');
-    const { stdout } = await execFileAsync('python', [
-      scriptPath,
-      'crop-single',
-      '--pdf',
-      file.storagePath,
-      '--page',
-      String(params.page),
-      '--x',
-      String(params.x),
-      '--y',
-      String(params.y),
-      '--width',
-      String(params.width),
-      '--height',
-      String(params.height),
-      '--output-file',
-      outputFilePath,
-      '--dpi',
-      '180',
-    ], {
-      maxBuffer: 15 * 1024 * 1024,
-      timeout: 30000,
-      env: safePythonEnvironment(),
-    });
+    const { pathForPython, cleanupTemp } = this.preparePdfPathForPython(file.storagePath);
+    let stdout: string;
+    try {
+      const execRes = await execFileAsync('python', [
+        scriptPath,
+        'crop-single',
+        '--pdf',
+        pathForPython,
+        '--page',
+        String(params.page),
+        '--x',
+        String(params.x),
+        '--y',
+        String(params.y),
+        '--width',
+        String(params.width),
+        '--height',
+        String(params.height),
+        '--output-file',
+        outputFilePath,
+        '--dpi',
+        '180',
+      ], {
+        maxBuffer: 15 * 1024 * 1024,
+        timeout: 30000,
+        env: safePythonEnvironment(),
+      });
+      stdout = execRes.stdout;
+    } finally {
+      cleanupTemp();
+    }
 
     const cropRes = JSON.parse(stdout);
     if (!cropRes.success) {
@@ -924,19 +977,23 @@ JSON OUTPUT SCHEMA:
    * Extracts questions from raw text using AI
    */
   private async extractQuestionsFromText(text: string): Promise<ExtractedQuestionDraft[]> {
-    if (!text.trim()) return [];
-    if (!this.genAI) return this.extractQuestionsWithTextParser(text);
-    if (text.length > 14000) {
+    const boundedText = (text || '').slice(0, 200_000);
+    if (!boundedText.trim()) return [];
+    if (!this.genAI) return this.extractQuestionsWithTextParser(boundedText);
+    if (boundedText.length > 14000) {
       const chunks: string[] = [];
-      let remaining = text;
-      while (remaining.length > 14000) {
+      let remaining = boundedText;
+      while (remaining.length > 14000 && chunks.length < 15) {
         let cut = remaining.lastIndexOf('\n', 14000);
         if (cut < 7000) cut = 14000;
         chunks.push(remaining.slice(0, cut));
         remaining = remaining.slice(cut);
       }
-      if (remaining.trim()) chunks.push(remaining);
-      const parts = await Promise.all(chunks.map((chunk) => this.extractQuestionsFromText(chunk)));
+      if (remaining.trim() && chunks.length < 15) chunks.push(remaining);
+      const parts: ExtractedQuestionDraft[][] = [];
+      for (const chunk of chunks) {
+        parts.push(await this.extractQuestionsFromText(chunk));
+      }
       const unique = new Map<number, ExtractedQuestionDraft>();
       for (const part of parts.flat()) if (!unique.has(part.questionNumber)) unique.set(part.questionNumber, part);
       return [...unique.values()].sort((a, b) => a.questionNumber - b.questionNumber);
@@ -1062,15 +1119,27 @@ Retorne APENAS um array JSON de questões com a estrutura:
     // the old regex fallback below only works for a subset of generated PDFs.
     try {
       const pdfjs: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
-      const document = await pdfjs.getDocument({ data: new Uint8Array(buffer), disableWorker: true }).promise;
-      const pages: string[] = [];
-      for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
-        const page = await document.getPage(pageNumber);
-        const content = await page.getTextContent();
-        pages.push((content.items || []).map((item: any) => item.str || '').join(' '));
+      const loadingTask = pdfjs.getDocument({
+        data: new Uint8Array(buffer),
+        disableWorker: true,
+        useSystemFonts: false,
+        disableFontFace: true,
+        isEvalSupported: false,
+      });
+      try {
+        const document = await loadingTask.promise;
+        const pages: string[] = [];
+        const maxPages = Math.min(document.numPages, 200);
+        for (let pageNumber = 1; pageNumber <= maxPages; pageNumber += 1) {
+          const page = await document.getPage(pageNumber);
+          const content = await page.getTextContent();
+          pages.push((content.items || []).map((item: any) => item.str || '').join(' '));
+        }
+        const text = pages.join('\n');
+        if (text.trim()) return text;
+      } finally {
+        await loadingTask.destroy().catch(() => undefined);
       }
-      const text = pages.join('\n');
-      if (text.trim()) return text;
     } catch (err) {
       console.warn('[PDF Text Layer Warning]:', err);
     }
@@ -1086,14 +1155,26 @@ Retorne APENAS um array JSON de questões com a estrutura:
   private async extractPdfPageTexts(buffer: Buffer): Promise<string[]> {
     try {
       const pdfjs: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
-      const document = await pdfjs.getDocument({ data: new Uint8Array(buffer), disableWorker: true }).promise;
-      const pages: string[] = [];
-      for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
-        const page = await document.getPage(pageNumber);
-        const content = await page.getTextContent();
-        pages.push((content.items || []).map((item: any) => item.str || '').join(' '));
+      const loadingTask = pdfjs.getDocument({
+        data: new Uint8Array(buffer),
+        disableWorker: true,
+        useSystemFonts: false,
+        disableFontFace: true,
+        isEvalSupported: false,
+      });
+      try {
+        const document = await loadingTask.promise;
+        const pages: string[] = [];
+        const maxPages = Math.min(document.numPages, 200);
+        for (let pageNumber = 1; pageNumber <= maxPages; pageNumber += 1) {
+          const page = await document.getPage(pageNumber);
+          const content = await page.getTextContent();
+          pages.push((content.items || []).map((item: any) => item.str || '').join(' '));
+        }
+        return pages;
+      } finally {
+        await loadingTask.destroy().catch(() => undefined);
       }
-      return pages;
     } catch (err) {
       console.warn('[PDF Page Text Warning]:', err);
       return [];
@@ -1129,7 +1210,7 @@ Retorne APENAS um array JSON de questões com a estrutura:
         discipline: this.normalizeDiscipline(item.discipline || 'Conhecimentos Gerais'),
         topic: String(item.topic || 'Geral').trim(),
         subtopic: String(item.subtopic || 'Geral').trim(),
-        difficulty: (['FÃ¡cil', 'MÃ©dio', 'DifÃ­cil'].includes(item.difficulty) ? item.difficulty : 'MÃ©dio') as ExamDifficulty,
+        difficulty: (['Fácil', 'Médio', 'Difícil'].includes(item.difficulty) ? item.difficulty : 'Médio') as ExamDifficulty,
       })).filter((item) => item.statement.length > 0 && item.options.length >= 2);
     } catch (err) {
       console.warn('[Image Extraction Warning]:', err);
@@ -1138,20 +1219,31 @@ Retorne APENAS um array JSON de questões com a estrutura:
   }
 
   private async renderQuestionPages(buffer: Buffer, questions: ExtractedQuestionDraft[]): Promise<Map<number, string[]>> {
-    const pageNumbers = [...new Set(questions.map((question) => question.pageNumber).filter((page): page is number => Boolean(page && page > 0)))];
+    const pageNumbers = [...new Set(questions.map((question) => question.pageNumber).filter((page): page is number => Boolean(page && page > 0)))].slice(0, 50);
     const result = new Map<number, string[]>();
     if (pageNumbers.length === 0) return result;
     const pdfjs: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const document = await pdfjs.getDocument({ data: new Uint8Array(buffer), disableWorker: true }).promise;
-    for (const pageNumber of pageNumbers) {
-      if (pageNumber > document.numPages) continue;
-      const page = await document.getPage(pageNumber);
-      const viewport = page.getViewport({ scale: 1.35 });
-      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      result.set(pageNumber, [canvas.toDataURL('image/jpeg', 0.78)]);
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(buffer),
+      disableWorker: true,
+      useSystemFonts: false,
+      disableFontFace: true,
+      isEvalSupported: false,
+    });
+    try {
+      const document = await loadingTask.promise;
+      for (const pageNumber of pageNumbers) {
+        if (pageNumber > document.numPages) continue;
+        const page = await document.getPage(pageNumber);
+        const viewport = page.getViewport({ scale: 1.35 });
+        const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        result.set(pageNumber, [canvas.toDataURL('image/jpeg', 0.78)]);
+      }
+      return result;
+    } finally {
+      await loadingTask.destroy().catch(() => undefined);
     }
-    return result;
   }
 
   private async extractQuestionsFromPdfBuffer(buffer: Buffer): Promise<ExtractedQuestionDraft[]> {

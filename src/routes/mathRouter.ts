@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
+import { getDb, isDatabaseOpen } from '../db/database';
+import { ConsentRepository } from '../db/repositories';
 import { createRateLimitRedisStore } from '../services/redisService';
 import { MATH_COMMANDS } from '../services/math/commands';
 import { solveWithLocalEngine, validateMathInput } from '../services/math/localMathEngine';
@@ -59,8 +61,24 @@ async function solveExpressionPipeline(
   };
 }
 
-export function createMathRouter(requireAuthMiddleware: any): Router {
+export function createMathRouter(
+  requireAuthMiddleware: any,
+  isAiConsentRevokedFn?: (userId: string) => boolean
+): Router {
   const router = Router();
+
+  const isAiConsentRevoked = (req: Request): boolean => {
+    const userId = (req as any).user?.userId;
+    if (typeof userId !== 'string' || !userId.trim()) return false;
+    if (isAiConsentRevokedFn) return isAiConsentRevokedFn(userId);
+    if (!isDatabaseOpen()) return false;
+    try {
+      const record = new ConsentRepository(getDb().getRawDb()).findLatestByCategory(userId, 'ai_processing');
+      return record?.status === 'revoked';
+    } catch {
+      return true;
+    }
+  };
 
   const mathLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -97,20 +115,36 @@ export function createMathRouter(requireAuthMiddleware: any): Router {
       });
     }
 
+    const effectivePreferLocal = Boolean(preferLocal) || isAiConsentRevoked(req);
     const result = await solveExpressionPipeline(
       expression,
       typeof command === 'string' ? command : undefined,
-      Boolean(preferLocal)
+      effectivePreferLocal
     );
     return res.status(result.status).json(result.payload);
   });
 
   router.post('/solve-image', async (req: Request, res: Response) => {
+    if (isAiConsentRevoked(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'CONSENT_REQUIRED',
+        message: 'O processamento por IA externa foi revogado nas preferências de privacidade (LGPD).',
+      });
+    }
     const { imageBase64, mimeType, hint, preferLocal } = req.body || {};
     if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
       return res.status(400).json({
         ok: false,
         error: 'Nenhuma imagem enviada.',
+      });
+    }
+
+    const maxAllowedBase64Len = Math.ceil((MAX_MATH_IMAGE_BYTES * 4) / 3) + 256;
+    if (imageBase64.length > maxAllowedBase64Len) {
+      return res.status(400).json({
+        ok: false,
+        error: 'A imagem excede o limite máximo de 5 MB.',
       });
     }
 

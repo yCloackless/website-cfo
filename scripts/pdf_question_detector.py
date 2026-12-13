@@ -37,6 +37,10 @@ if hasattr(sys.stderr, 'reconfigure'):
 # ==============================================================================
 
 DEFAULT_DPI = 180
+MIN_DPI = 36
+MAX_DPI = 300
+MAX_PDF_PAGES = 200
+MAX_PIXMAP_PIXELS = 40_000_000  # ~120MB RGB upper bound against PDF pixel bombs
 SCALE_FACTOR = DEFAULT_DPI / 72.0  # 180 / 72 = 2.5x
 
 TOP_PADDING = 8.0
@@ -390,177 +394,182 @@ def analyze_pdf(pdf_path: str, output_dir: str, dpi: int = DEFAULT_DPI) -> Dict[
     Executa a análise determinística completa do PDF, detecção de questões,
     cálculo de bounding boxes, suporte a 2 colunas e recorte de imagens WebP.
     """
+    if dpi < MIN_DPI or dpi > MAX_DPI:
+        return {"success": False, "error": "INVALID_DPI"}
     doc = fitz.open(pdf_path)
-    total_pages = len(doc)
-    os.makedirs(output_dir, exist_ok=True)
+    try:
+        total_pages = len(doc)
+        if total_pages > MAX_PDF_PAGES:
+            return {"success": False, "error": "MAX_PDF_PAGES_EXCEEDED"}
+        os.makedirs(output_dir, exist_ok=True)
 
-    detected_questions: List[Dict[str, Any]] = []
-    support_materials: List[Dict[str, Any]] = []
+        detected_questions: List[Dict[str, Any]] = []
+        support_materials: List[Dict[str, Any]] = []
 
-    # Estado de extração progressiva
-    current_question: Optional[Dict[str, Any]] = None
-    last_detected_num = 0
-    current_discipline = "Conhecimentos Gerais"
+        # Estado de extração progressiva
+        current_question: Optional[Dict[str, Any]] = None
+        last_detected_num = 0
+        current_discipline = "Conhecimentos Gerais"
 
-    for page_idx in range(total_pages):
-        page = doc[page_idx]
-        page_num = page_idx + 1
-        page_rect = page.rect
+        for page_idx in range(total_pages):
+            page = doc[page_idx]
+            page_num = page_idx + 1
+            page_rect = page.rect
 
-        is_native, char_count = detect_page_text_density(page)
-        num_cols, divider_x = detect_page_columns(page)
+            is_native, char_count = detect_page_text_density(page)
+            num_cols, divider_x = detect_page_columns(page)
 
-        ordered_blocks = extract_ordered_blocks(page, num_cols, divider_x)
+            ordered_blocks = extract_ordered_blocks(page, num_cols, divider_x)
 
-        # Se for capa ou folha de instruções inicial, não inicia questões
-        page_raw_text = page.get_text("text") or ""
-        is_cover_page = page_num <= 2 and (
-            "CONCURSO PÚBLICO" in page_raw_text or
-            "CADERNO DE QUESTÕES" in page_raw_text or
-            "FOLHA DE RESPOSTAS" in page_raw_text
-        )
-
-        # A cover may share its header with the beginning of the questions.
-        # Never discard a page that already contains a valid question anchor.
-        if is_cover_page:
-            has_question_anchor = any(
-                check_question_anchor(block["lines"][0]) is not None
-                for block in ordered_blocks
-                if block.get("lines")
+            # Se for capa ou folha de instruções inicial, não inicia questões
+            page_raw_text = page.get_text("text") or ""
+            is_cover_page = page_num <= 2 and (
+                "CONCURSO PÚBLICO" in page_raw_text or
+                "CADERNO DE QUESTÕES" in page_raw_text or
+                "FOLHA DE RESPOSTAS" in page_raw_text
             )
-            is_cover_page = not has_question_anchor
 
-        # Determina os limites x das colunas
-        col_bounds = {}
-        if num_cols == 2 and divider_x is not None:
-            col_bounds[0] = (0.0, divider_x)
-            col_bounds[1] = (divider_x, page_rect.width)
-        else:
-            col_bounds[0] = (0.0, page_rect.width)
-
-        for block in ordered_blocks:
-            lines = block["lines"]
-            if not lines:
-                continue
-
-            # Atualiza a disciplina corrente se o bloco for um cabeçalho de disciplina
-            clean_block_text = " ".join(lines).strip()
-            for disc_regex, disc_name in DISCIPLINE_HEADER_PATTERNS:
-                if disc_regex.search(clean_block_text):
-                    current_discipline = disc_name
-                    break
-
-            # Se for página de capa/instruções, pula detecção de âncoras de questão
+            # A cover may share its header with the beginning of the questions.
+            # Never discard a page that already contains a valid question anchor.
             if is_cover_page:
-                continue
+                has_question_anchor = any(
+                    check_question_anchor(block["lines"][0]) is not None
+                    for block in ordered_blocks
+                    if block.get("lines")
+                )
+                is_cover_page = not has_question_anchor
 
-            # Repeated page headers must not be appended to the previous
-            # question when a new page starts.
-            if any(hf.search(clean_block_text) for hf in HEADER_FOOTER_PATTERNS):
-                continue
+            # Determina os limites x das colunas
+            col_bounds = {}
+            if num_cols == 2 and divider_x is not None:
+                col_bounds[0] = (0.0, divider_x)
+                col_bounds[1] = (divider_x, page_rect.width)
+            else:
+                col_bounds[0] = (0.0, page_rect.width)
 
-            # Ignora blocos muito colados no topo ou no rodapé extremo
-            if block["y0"] < 20.0 or block["y1"] > (page_rect.height - 35.0):
+            for block in ordered_blocks:
+                lines = block["lines"]
+                if not lines:
+                    continue
+
+                # Atualiza a disciplina corrente se o bloco for um cabeçalho de disciplina
+                clean_block_text = " ".join(lines).strip()
+                for disc_regex, disc_name in DISCIPLINE_HEADER_PATTERNS:
+                    if disc_regex.search(clean_block_text):
+                        current_discipline = disc_name
+                        break
+
+                # Se for página de capa/instruções, pula detecção de âncoras de questão
+                if is_cover_page:
+                    continue
+
+                # Repeated page headers must not be appended to the previous
+                # question when a new page starts.
                 if any(hf.search(clean_block_text) for hf in HEADER_FOOTER_PATTERNS):
                     continue
 
-            first_line = lines[0].replace("\t", " ").strip()
-            anchor = check_question_anchor(first_line)
+                # Ignora blocos muito colados no topo ou no rodapé extremo
+                if block["y0"] < 20.0 or block["y1"] > (page_rect.height - 35.0):
+                    if any(hf.search(clean_block_text) for hf in HEADER_FOOTER_PATTERNS):
+                        continue
 
-            if anchor:
-                q_num, base_confidence = anchor
+                first_line = lines[0].replace("\t", " ").strip()
+                anchor = check_question_anchor(first_line)
 
-                # Validação de sequência rigorosa para evitar falsos positivos
-                is_valid_sequence = False
-                if last_detected_num == 0:
-                    if q_num == 1:
+                if anchor:
+                    q_num, base_confidence = anchor
+
+                    # Validação de sequência rigorosa para evitar falsos positivos
+                    is_valid_sequence = False
+                    if last_detected_num == 0:
+                        if q_num == 1:
+                            is_valid_sequence = True
+                    elif q_num == last_detected_num + 1:
                         is_valid_sequence = True
-                elif q_num == last_detected_num + 1:
-                    is_valid_sequence = True
-                    base_confidence = min(1.0, base_confidence + 0.08)
-                elif q_num > last_detected_num and q_num <= last_detected_num + 3:
-                    is_valid_sequence = True  # Pulo pequeno tolerado
-                # Se q_num <= last_detected_num, descarta (número menor em fração/equação)
+                        base_confidence = min(1.0, base_confidence + 0.08)
+                    elif q_num > last_detected_num and q_num <= last_detected_num + 3:
+                        is_valid_sequence = True  # Pulo pequeno tolerado
+                    # Se q_num <= last_detected_num, descarta (número menor em fração/equação)
 
-                if is_valid_sequence:
-                    # Finaliza a questão anterior se houver
-                    if current_question is not None:
-                        finalize_question(doc, current_question, output_dir, dpi)
-                        detected_questions.append(current_question)
+                    if is_valid_sequence:
+                        # Finaliza a questão anterior se houver
+                        if current_question is not None:
+                            finalize_question(doc, current_question, output_dir, dpi)
+                            detected_questions.append(current_question)
 
-                    # Inicia nova questão
-                    last_detected_num = q_num
-                    col_idx = block["column"]
-                    col_min, col_max = col_bounds.get(col_idx, (0.0, page_rect.width))
+                        # Inicia nova questão
+                        last_detected_num = q_num
+                        col_idx = block["column"]
+                        col_min, col_max = col_bounds.get(col_idx, (0.0, page_rect.width))
 
-                    current_question = {
-                        "questionNumber": q_num,
-                        "confidence": base_confidence,
-                        "status": "READY" if base_confidence >= 0.88 else "NEEDS_REVIEW",
-                        "discipline": current_discipline,
-                        "blocks": [block],
-                        "segments": [],
-                        "current_page": page_num,
-                        "current_col": col_idx,
-                        "col_min": col_min,
-                        "col_max": col_max,
-                        "x0": block["x0"],
-                        "y0": block["y0"],
-                        "x1": block["x1"],
-                        "y1": block["y1"],
-                    }
-                    continue
+                        current_question = {
+                            "questionNumber": q_num,
+                            "confidence": base_confidence,
+                            "status": "READY" if base_confidence >= 0.88 else "NEEDS_REVIEW",
+                            "discipline": current_discipline,
+                            "blocks": [block],
+                            "segments": [],
+                            "current_page": page_num,
+                            "current_col": col_idx,
+                            "col_min": col_min,
+                            "col_max": col_max,
+                            "x0": block["x0"],
+                            "y0": block["y0"],
+                            "x1": block["x1"],
+                            "y1": block["y1"],
+                        }
+                        continue
 
-            # Se estamos dentro de uma questão, acumula blocos
-            if current_question is not None:
-                q_page = current_question["current_page"]
-                q_col = current_question["current_col"]
+                # Se estamos dentro de uma questão, acumula blocos
+                if current_question is not None:
+                    q_page = current_question["current_page"]
+                    q_col = current_question["current_col"]
 
-                # Verifica se houve mudança de coluna ou de página (continuidade multi-segmento)
-                if page_num != q_page or block["column"] != q_col:
-                    # Fecha o segmento atual
-                    segment_bounds = apply_safe_bounds(
-                        doc[q_page - 1].rect,
-                        current_question["x0"],
-                        current_question["y0"],
-                        current_question["x1"],
-                        current_question["y1"],
-                        current_question["col_min"],
-                        current_question["col_max"]
-                    )
-                    current_question["segments"].append({
-                        "page": q_page,
-                        "orderNum": len(current_question["segments"]) + 1,
-                        "bounds": segment_bounds,
-                        "source": "pdf_text"
-                    })
+                    # Verifica se houve mudança de coluna ou de página (continuidade multi-segmento)
+                    if page_num != q_page or block["column"] != q_col:
+                        # Fecha o segmento atual
+                        segment_bounds = apply_safe_bounds(
+                            doc[q_page - 1].rect,
+                            current_question["x0"],
+                            current_question["y0"],
+                            current_question["x1"],
+                            current_question["y1"],
+                            current_question["col_min"],
+                            current_question["col_max"]
+                        )
+                        current_question["segments"].append({
+                            "page": q_page,
+                            "orderNum": len(current_question["segments"]) + 1,
+                            "bounds": segment_bounds,
+                            "source": "pdf_text"
+                        })
 
-                    # Inicia novo segmento na nova coluna/página
-                    col_idx = block["column"]
-                    col_min, col_max = col_bounds.get(col_idx, (0.0, page_rect.width))
-                    current_question["current_page"] = page_num
-                    current_question["current_col"] = col_idx
-                    current_question["col_min"] = col_min
-                    current_question["col_max"] = col_max
-                    current_question["x0"] = float(block["x0"])
-                    current_question["y0"] = float(block["y0"])
-                    current_question["x1"] = float(block["x1"])
-                    current_question["y1"] = float(block["y1"])
-                else:
-                    # Atualiza os limites do segmento atual na mesma coluna
-                    current_question["x0"] = min(float(current_question["x0"]), float(block["x0"]))
-                    current_question["y0"] = min(float(current_question["y0"]), float(block["y0"]))
-                    current_question["x1"] = max(float(current_question["x1"]), float(block["x1"]))
-                    current_question["y1"] = max(float(current_question["y1"]), float(block["y1"]))
+                        # Inicia novo segmento na nova coluna/página
+                        col_idx = block["column"]
+                        col_min, col_max = col_bounds.get(col_idx, (0.0, page_rect.width))
+                        current_question["current_page"] = page_num
+                        current_question["current_col"] = col_idx
+                        current_question["col_min"] = col_min
+                        current_question["col_max"] = col_max
+                        current_question["x0"] = float(block["x0"])
+                        current_question["y0"] = float(block["y0"])
+                        current_question["x1"] = float(block["x1"])
+                        current_question["y1"] = float(block["y1"])
+                    else:
+                        # Atualiza os limites do segmento atual na mesma coluna
+                        current_question["x0"] = min(float(current_question["x0"]), float(block["x0"]))
+                        current_question["y0"] = min(float(current_question["y0"]), float(block["y0"]))
+                        current_question["x1"] = max(float(current_question["x1"]), float(block["x1"]))
+                        current_question["y1"] = max(float(current_question["y1"]), float(block["y1"]))
 
-                current_question["blocks"].append(block)
+                    current_question["blocks"].append(block)
 
-    # Finaliza a última questão processada
-    if current_question is not None:
-        finalize_question(doc, current_question, output_dir, dpi)
-        detected_questions.append(current_question)
-
-    doc.close()
+        # Finaliza a última questão processada
+        if current_question is not None:
+            finalize_question(doc, current_question, output_dir, dpi)
+            detected_questions.append(current_question)
+    finally:
+        doc.close()
 
     # Prepara o payload final para retorno
     results = []
@@ -711,6 +720,9 @@ def render_and_crop(
             bounds["x"] + bounds["width"],
             bounds["y"] + bounds["height"]
         )
+        est_pixels = (clip_rect.width * scale) * (clip_rect.height * scale)
+        if est_pixels <= 0 or est_pixels > MAX_PIXMAP_PIXELS:
+            return None
 
         pix = page.get_pixmap(matrix=matrix, clip=clip_rect, alpha=False)
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
@@ -751,41 +763,45 @@ def crop_single_segment(
     """
     Executa o recorte pontual solicitado pela revisão manual do admin.
     """
+    if dpi < MIN_DPI or dpi > MAX_DPI:
+        return {"success": False, "error": "INVALID_DPI"}
     doc = fitz.open(pdf_path)
-    if page_num < 1 or page_num > len(doc):
+    try:
+        if page_num < 1 or page_num > len(doc):
+            return {"success": False, "error": "INVALID_PAGE_NUMBER"}
+
+        page = doc[page_num - 1]
+        page_rect = page.rect
+
+        # Validação geométrica estrita
+        if not all(math.isfinite(v) for v in (x, y, width, height)) or x < 0 or y < 0 or width <= 0 or height <= 0:
+            return {"success": False, "error": "INVALID_COORDINATES"}
+
+        if (x + width) > (page_rect.width + 5.0) or (y + height) > (page_rect.height + 5.0):
+            return {"success": False, "error": "COORDINATES_EXCEED_PAGE_BOUNDS"}
+
+        scale = dpi / 72.0
+        matrix = fitz.Matrix(scale, scale)
+        clip_rect = fitz.Rect(x, y, x + width, y + height)
+        est_pixels = (clip_rect.width * scale) * (clip_rect.height * scale)
+        if est_pixels > MAX_PIXMAP_PIXELS:
+            return {"success": False, "error": "CROP_PIXMAP_TOO_LARGE"}
+
+        pix = page.get_pixmap(matrix=matrix, clip=clip_rect, alpha=False)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+        img.save(output_file, "WEBP", quality=92, method=6)
+
+        return {
+            "success": True,
+            "filePath": output_file,
+            "width": pix.width,
+            "height": pix.height,
+            "dpi": dpi
+        }
+    finally:
         doc.close()
-        return {"success": False, "error": "INVALID_PAGE_NUMBER"}
-
-    page = doc[page_num - 1]
-    page_rect = page.rect
-
-    # Validação geométrica estrita
-    if x < 0 or y < 0 or width <= 0 or height <= 0:
-        doc.close()
-        return {"success": False, "error": "INVALID_COORDINATES"}
-
-    if (x + width) > (page_rect.width + 5.0) or (y + height) > (page_rect.height + 5.0):
-        doc.close()
-        return {"success": False, "error": "COORDINATES_EXCEED_PAGE_BOUNDS"}
-
-    scale = dpi / 72.0
-    matrix = fitz.Matrix(scale, scale)
-    clip_rect = fitz.Rect(x, y, x + width, y + height)
-
-    pix = page.get_pixmap(matrix=matrix, clip=clip_rect, alpha=False)
-    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
-    img.save(output_file, "WEBP", quality=92, method=6)
-
-    doc.close()
-    return {
-        "success": True,
-        "filePath": output_file,
-        "width": pix.width,
-        "height": pix.height,
-        "dpi": dpi
-    }
 
 
 # ==============================================================================
@@ -796,31 +812,37 @@ def render_full_page(pdf_path: str, page_num: int, output_file: str, dpi: int = 
     """
     Renderiza uma página completa em resolução adequada para servir de base ao Editor Visual.
     """
+    if dpi < MIN_DPI or dpi > MAX_DPI:
+        return {"success": False, "error": "INVALID_DPI"}
     doc = fitz.open(pdf_path)
-    if page_num < 1 or page_num > len(doc):
+    try:
+        if page_num < 1 or page_num > len(doc):
+            return {"success": False, "error": "INVALID_PAGE_NUMBER"}
+
+        page = doc[page_num - 1]
+        scale = dpi / 72.0
+        est_pixels = (page.rect.width * scale) * (page.rect.height * scale)
+        if est_pixels <= 0 or est_pixels > MAX_PIXMAP_PIXELS:
+            return {"success": False, "error": "PAGE_PIXMAP_TOO_LARGE"}
+        matrix = fitz.Matrix(scale, scale)
+        pix = page.get_pixmap(matrix=matrix, alpha=False)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+        img.save(output_file, "WEBP", quality=85)
+
+        return {
+            "success": True,
+            "page": page_num,
+            "filePath": output_file,
+            "width": pix.width,
+            "height": pix.height,
+            "pageWidthPt": page.rect.width,
+            "pageHeightPt": page.rect.height,
+            "dpi": dpi
+        }
+    finally:
         doc.close()
-        return {"success": False, "error": "INVALID_PAGE_NUMBER"}
-
-    page = doc[page_num - 1]
-    scale = dpi / 72.0
-    matrix = fitz.Matrix(scale, scale)
-    pix = page.get_pixmap(matrix=matrix, alpha=False)
-    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
-    img.save(output_file, "WEBP", quality=85)
-
-    doc.close()
-    return {
-        "success": True,
-        "page": page_num,
-        "filePath": output_file,
-        "width": pix.width,
-        "height": pix.height,
-        "pageWidthPt": page.rect.width,
-        "pageHeightPt": page.rect.height,
-        "dpi": dpi
-    }
 
 
 # ==============================================================================

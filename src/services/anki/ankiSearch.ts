@@ -41,12 +41,13 @@ export class AnkiSearch {
     if (!rawQuery || !rawQuery.trim()) {
       return tokens;
     }
+    const boundedQuery = rawQuery.slice(0, 500);
 
     // Match quoted strings or whitespace-delimited terms
     const termRegex = /(-?)([a-zA-Z_]+):(?:"([^"]+)"|([^\s]+))|(-?)"([^"]+)"|(-?[^\s]+)/g;
     let match: RegExpExecArray | null;
 
-    while ((match = termRegex.exec(rawQuery)) !== null) {
+    while ((match = termRegex.exec(boundedQuery)) !== null) {
       if (match[2]) {
         // Tagged term like deck:foo or -is:due
         const negated = match[1] === '-';

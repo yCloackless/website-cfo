@@ -58,7 +58,7 @@ export function loadWeeklyGoalHours(): number {
     const raw = localStorage.getItem(STORAGE_KEYS.WEEKLY_GOAL);
     if (raw) {
       const parsed = parseFloat(raw);
-      if (!isNaN(parsed) && parsed > 0) {
+      if (Number.isFinite(parsed) && parsed > 0) {
         return parsed;
       }
     }
@@ -169,6 +169,7 @@ export function getOrCreateCurrentCycle(): { cycle: WeeklyCycle; wasReset: boole
     let purged = false;
     const sanitizedEntries: Record<string, StudyEntry> = {};
     for (const [key, val] of Object.entries(storedCycle.entries)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
       if (key.startsWith('legislacao_') || val.subjectId === 'legislacao') {
         purged = true;
       } else {

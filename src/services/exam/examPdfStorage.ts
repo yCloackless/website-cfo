@@ -54,11 +54,16 @@ export function compressPdfBuffer(buffer: Buffer): { buffer: Buffer; isCompresse
  * e o descomprime em tempo real. Se já for o PDF descompactado (%PDF-),
  * retorna intacto com 100% de compatibilidade retroativa.
  */
+const MAX_DECOMPRESSED_PDF_BYTES = 60 * 1024 * 1024;
+
 export function decompressPdfBuffer(buffer: Buffer): Buffer {
   if (buffer && buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b) {
     try {
-      return zlib.gunzipSync(buffer);
-    } catch (err) {
+      return zlib.gunzipSync(buffer, { maxOutputLength: MAX_DECOMPRESSED_PDF_BYTES });
+    } catch (err: any) {
+      if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+        throw new Error('PDF_DECOMPRESSION_LIMIT_EXCEEDED');
+      }
       console.warn('[Exam Storage] Falha ao descompactar buffer Gzip, retornando buffer bruto:', err);
     }
   }
@@ -90,7 +95,9 @@ async function requestExamR2Object(
   const dateStamp = amzDate.substring(0, 8);
 
   const normalizedKey = key.replace(/^\/+/, '');
-  const canonicalUri = '/' + config.bucket + '/' + normalizedKey.split('/').map(encodeURIComponent).join('/');
+  const encodedKey = normalizedKey.split('/').map(encodeURIComponent).join('/');
+  const basePath = config.endpoint.pathname.replace(/\/$/, '');
+  const canonicalUri = `${basePath}/${encodeURIComponent(config.bucket)}/${encodedKey}`;
   const payloadHash = crypto.createHash('sha256').update(body || '').digest('hex');
 
   const headers: Record<string, string> = {
@@ -220,7 +227,14 @@ export async function getExamPdf(userId: string, fileId: string): Promise<Buffer
       throw new Error(`R2_EXAM_FETCH_FAILED: ${r2Response.status}`);
     }
 
+    const contentLength = Number(r2Response.headers.get('content-length') || 0);
+    if (contentLength > MAX_DECOMPRESSED_PDF_BYTES) {
+      throw new Error('R2_EXAM_OBJECT_TOO_LARGE');
+    }
     const arrayBuffer = await r2Response.arrayBuffer();
+    if (arrayBuffer.byteLength > MAX_DECOMPRESSED_PDF_BYTES) {
+      throw new Error('R2_EXAM_OBJECT_TOO_LARGE');
+    }
     const storedBuffer = Buffer.from(arrayBuffer);
 
     // Restaura o arquivo no cache local para que as próximas leituras sejam instantâneas

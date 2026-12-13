@@ -87,6 +87,51 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
     },
   });
 
+  const MAX_NOTE_FIELDS = 50;
+  const MAX_NOTE_FIELD_CHARS = 100_000;
+  const MAX_NOTE_TAGS = 100;
+  const MAX_NOTE_TAG_CHARS = 100;
+  const SAFE_ANKI_MEDIA_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'audio/mpeg',
+    'audio/ogg',
+    'audio/wav',
+    'audio/mp4',
+  ]);
+
+  const sanitizeFields = (rawFields: unknown): string[] | null => {
+    if (!Array.isArray(rawFields) || rawFields.length === 0 || rawFields.length > MAX_NOTE_FIELDS) {
+      return null;
+    }
+    const clean: string[] = [];
+    for (const f of rawFields) {
+      const s = String(f ?? '');
+      if (s.length > MAX_NOTE_FIELD_CHARS) return null;
+      clean.push(s);
+    }
+    return clean;
+  };
+
+  const sanitizeTags = (rawTags: unknown): string[] | null => {
+    if (rawTags === undefined) return [];
+    if (!Array.isArray(rawTags) || rawTags.length > MAX_NOTE_TAGS) return null;
+    const clean: string[] = [];
+    for (const t of rawTags) {
+      if (typeof t !== 'string') return null;
+      const trimmed = t.trim().slice(0, MAX_NOTE_TAG_CHARS);
+      if (trimmed) clean.push(trimmed);
+    }
+    return clean;
+  };
+
+  const isSafeMediaParam = (raw: string): boolean => {
+    if (!raw || raw === '.' || raw === '..' || raw.length > 255) return false;
+    return !raw.includes('/') && !raw.includes('\\') && !raw.includes('\0') && !raw.includes('..');
+  };
+
   // =========================================================================
   // 1. DECKS
   // =========================================================================
@@ -343,11 +388,25 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         });
       }
 
-      const cleanFields = fields.map((f) => String(f ?? ''));
+      const cleanFields = sanitizeFields(fields);
+      if (!cleanFields) {
+        return res.status(400).json({
+          error: 'INVALID_PAYLOAD',
+          message: 'Campos da nota inválidos ou excedem os limites permitidos.',
+        });
+      }
       if (!cleanFields.some((f) => f.trim().length > 0)) {
         return res.status(400).json({
           error: 'EMPTY_NOTE',
           message: 'Pelo menos um campo da nota deve conter conteúdo.',
+        });
+      }
+
+      const cleanTags = sanitizeTags(tags);
+      if (cleanTags === null) {
+        return res.status(400).json({
+          error: 'INVALID_PAYLOAD',
+          message: 'Tags inválidas ou excedem os limites permitidos.',
         });
       }
 
@@ -356,7 +415,7 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         deckId,
         notetypeId,
         fields: cleanFields,
-        tags: Array.isArray(tags) ? tags : [],
+        tags: cleanTags,
         importance: importance ? normalizeImportance(importance) : undefined,
       });
 
@@ -404,8 +463,22 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
       let createdCards = 0;
 
       for (const item of notes) {
-        const fields = Array.isArray(item.fields) ? item.fields : [String(item.front || item.question || ''), String(item.back || item.answer || '')];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Item de nota inválido no lote.' });
+        }
+        const rawFields = Array.isArray(item.fields)
+          ? item.fields
+          : [String(item.front || item.question || ''), String(item.back || item.answer || '')];
+        const fields = sanitizeFields(rawFields);
+        if (!fields) {
+          return res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Campos de nota inválidos no lote.' });
+        }
         if (!fields[0]?.trim() && !fields[1]?.trim()) continue;
+
+        const cleanTags = sanitizeTags(item.tags);
+        if (cleanTags === null) {
+          return res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Tags inválidas no lote.' });
+        }
 
         const rawImp = item.importance !== undefined ? item.importance : batchImportance;
         if (rawImp !== undefined && !isValidImportance(rawImp)) {
@@ -420,7 +493,7 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
           deckId,
           notetypeId: targetNtId,
           fields,
-          tags: Array.isArray(item.tags) ? item.tags : [],
+          tags: cleanTags,
           importance: itemImportance,
         });
         createdNotes++;
@@ -455,8 +528,22 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         return res.status(404).json({ error: 'NOTE_NOT_FOUND' });
       }
 
-      const targetFields = Array.isArray(fields) && fields.length > 0 ? fields.map(f => String(f ?? '')) : existing.fields;
-      const targetTags = tags !== undefined ? tags : existing.tags;
+      let targetFields = existing.fields;
+      if (fields !== undefined) {
+        const cleanFields = sanitizeFields(fields);
+        if (!cleanFields) {
+          return res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Campos inválidos ou excedem os limites permitidos.' });
+        }
+        targetFields = cleanFields;
+      }
+      let targetTags = existing.tags;
+      if (tags !== undefined) {
+        const cleanTags = sanitizeTags(tags);
+        if (cleanTags === null) {
+          return res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Tags inválidas ou excedem os limites permitidos.' });
+        }
+        targetTags = cleanTags;
+      }
       const targetImportance = importance !== undefined ? normalizeImportance(importance) : existing.importance;
 
       const updated = await repo.updateNote(user.userId, req.params.id, targetFields, targetTags, targetImportance);
@@ -477,7 +564,8 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
     try {
       const user = (req as any).user;
       const deckId = req.query.deckId ? String(req.query.deckId) : undefined;
-      const limit = req.query.limit ? Math.min(100, Math.max(1, parseInt(String(req.query.limit), 10))) : 50;
+      const parsedLimit = req.query.limit ? parseInt(String(req.query.limit), 10) : 50;
+      const limit = Number.isFinite(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
 
       const repo = getRepo();
       const cards = repo.getStudyQueue(user.userId, deckId, limit);
@@ -547,12 +635,15 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         });
       }
 
+      const safeElapsedMs = typeof elapsedTimeMs === 'number' && Number.isFinite(elapsedTimeMs)
+        ? Math.max(0, Math.min(3_600_000, Math.round(elapsedTimeMs)))
+        : 0;
       const repo = getRepo();
       const result = repo.rateCard(
         user.userId,
         req.params.id,
         numRating as Rating,
-        typeof elapsedTimeMs === 'number' ? elapsedTimeMs : 0
+        safeElapsedMs
       );
 
       return res.json({
@@ -636,8 +727,12 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
     try {
       const user = (req as any).user;
       const { flag } = req.body || {};
+      const parsedFlag = flag === undefined || flag === null ? 0 : Number(flag);
+      if (!Number.isInteger(parsedFlag) || parsedFlag < 0 || parsedFlag > 7) {
+        return res.status(400).json({ error: 'INVALID_FLAG', message: 'Flag deve ser um inteiro entre 0 e 7.' });
+      }
       const repo = getRepo();
-      const card = repo.setCardFlag(user.userId, req.params.id, (Number(flag) || 0) as CardFlag);
+      const card = repo.setCardFlag(user.userId, req.params.id, parsedFlag as CardFlag);
       if (!card) return res.status(404).json({ error: 'CARD_NOT_FOUND' });
 
       return res.json({ success: true, card });
@@ -667,7 +762,7 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
   router.get('/browser', requireAuthMiddleware, (req: Request, res: Response) => {
     try {
       const user = (req as any).user;
-      const queryStr = req.query.query ? String(req.query.query) : '';
+      const queryStr = req.query.query ? String(req.query.query).slice(0, 500) : '';
       const importanceParam = req.query.importance ? String(req.query.importance).toLowerCase() : undefined;
       let importanceFilter: FlashcardImportance | undefined = undefined;
       if (importanceParam) {
@@ -676,8 +771,10 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         }
         importanceFilter = normalizeImportance(importanceParam);
       }
-      const limit = req.query.limit ? Math.min(200, Math.max(1, parseInt(String(req.query.limit), 10))) : 50;
-      const offset = req.query.offset ? Math.max(0, parseInt(String(req.query.offset), 10)) : 0;
+      const parsedLimit = req.query.limit ? parseInt(String(req.query.limit), 10) : 50;
+      const parsedOffset = req.query.offset ? parseInt(String(req.query.offset), 10) : 0;
+      const limit = Number.isFinite(parsedLimit) ? Math.min(200, Math.max(1, parsedLimit)) : 50;
+      const offset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
 
       const repo = getRepo();
       const result = repo.listBrowserCards(user.userId, queryStr, limit, offset, importanceFilter);
@@ -841,11 +938,12 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
       const allDecks = repo.listDecks(user.userId);
       const deckMap = new Map<string, any>(allDecks.map(d => [d.id, d]));
 
-      const getFullPath = (d: any): string => {
-        if (d.name.includes('::') || !d.parentDeckId) return d.name;
+      const getFullPath = (d: any, visited = new Set<string>()): string => {
+        if (d.name.includes('::') || !d.parentDeckId || visited.has(d.id)) return d.name;
+        visited.add(d.id);
         const parent = deckMap.get(d.parentDeckId);
         if (!parent) return d.name;
-        return `${getFullPath(parent)}::${d.name}`;
+        return `${getFullPath(parent, visited)}::${d.name}`;
       };
 
       let exportDeckIds: string[] = [];
@@ -928,7 +1026,10 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         return res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'O arquivo .apkg excede o limite máximo permitido de 25MB.' });
       }
 
-      const apkgBuffer = Buffer.from(base64Data, 'base64');
+      const apkgBuffer = Buffer.from(base64Data.replace(/^data:[^;]+;base64,/, ''), 'base64');
+      if (apkgBuffer.length === 0) {
+        return res.status(400).json({ error: 'INVALID_APKG', message: 'Conteúdo .apkg inválido.' });
+      }
       const parsed = await AnkiApkgService.parseApkg(apkgBuffer);
       const repo = getRepo();
       const existingDecks = repo.listDecks(user.userId);
@@ -947,6 +1048,7 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
       // Validate actual magic bytes for images and disallow active SVG/HTML payloads.
       let mediaSavedCount = 0;
       for (const mf of parsed.mediaFiles) {
+        if (!isSafeMediaParam(mf.filename) || mf.buffer.length === 0) continue;
         const ext = path.extname(mf.filename).toLowerCase();
         if (ext === '.svg' || ext === '.html' || ext === '.htm') continue;
         let mime: string | null = null;
@@ -985,18 +1087,19 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
       let createdNotesCount = 0;
       let createdCardsCount = 0;
 
-      // Map deck name -> deckId
+      // Map lowercase deck name -> deckId (aligned with case-insensitive deck count check)
       const deckNameToId = new Map<string, string>();
-      existingDecks.forEach(d => deckNameToId.set(d.name, d.id));
+      existingDecks.forEach(d => deckNameToId.set(d.name.toLowerCase(), d.id));
 
       for (const pd of parsed.decks) {
-        if (!deckNameToId.has(pd.name)) {
+        const key = pd.name.toLowerCase();
+        if (!deckNameToId.has(key)) {
           const newDeck = repo.createDeck(user.userId, {
             name: pd.name,
             description: pd.description,
             configId: config.id,
           });
-          deckNameToId.set(pd.name, newDeck.id);
+          deckNameToId.set(key, newDeck.id);
           createdDecksCount++;
         }
       }
@@ -1004,14 +1107,14 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
       // If no deck was in package, ensure Default deck
       if (deckNameToId.size === 0) {
         const def = repo.createDeck(user.userId, { name: 'Importados' });
-        deckNameToId.set('Importados', def.id);
+        deckNameToId.set('importados', def.id);
       }
 
       const defaultDeckId = Array.from(deckNameToId.values())[0];
 
       // Import notes
       for (const pn of parsed.notes) {
-        const targetDeckId = deckNameToId.get(pn.deckName) || defaultDeckId;
+        const targetDeckId = deckNameToId.get(pn.deckName.toLowerCase()) || defaultDeckId;
         const targetNt = existingNotetypes.find(n => n.name === pn.notetypeName) || basicNt;
 
         const res = repo.createNote(user.userId, {
@@ -1037,6 +1140,9 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
       if (err instanceof MediaStorageNotConfiguredError) {
         return res.status(503).json({ error: 'MEDIA_STORAGE_UNAVAILABLE', message: 'O armazenamento persistente de imagens está indisponível.' });
       }
+      if (typeof err?.message === 'string' && err.message.startsWith('INVALID_APKG')) {
+        return res.status(400).json({ error: 'INVALID_APKG', message: 'Pacote .apkg inválido ou corrompido.' });
+      }
       return res.status(500).json({ error: 'IMPORT_FAILED', message: 'Falha interna.' });
     }
   });
@@ -1057,10 +1163,17 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         });
       }
 
+      const MAX_MEDIA_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+      if (imageBase64.length > Math.ceil((MAX_MEDIA_SIZE_BYTES * 4) / 3) + 256) {
+        return res.status(400).json({
+          error: 'INVALID_IMAGE',
+          message: 'O tamanho da imagem excede o limite máximo permitido de 5MB.',
+        });
+      }
+
       const base64Data = imageBase64.replace(/^data:image\/\w+;base64,/, '');
       const buffer = Buffer.from(base64Data, 'base64');
 
-      const MAX_MEDIA_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
       const validation = validateImageBuffer(buffer, MAX_MEDIA_SIZE_BYTES);
       if (!validation.valid || !validation.extension) {
         return res.status(400).json({
@@ -1103,6 +1216,9 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
   router.get('/media/:filename', requireAuthMiddleware, async (req: Request, res: Response) => {
     try {
       const user = (req as any).user;
+      if (!isSafeMediaParam(req.params.filename)) {
+        return res.status(400).json({ error: 'INVALID_FILENAME' });
+      }
       const repo = getRepo();
       const asset = await repo.getMedia(user.userId, req.params.filename);
 
@@ -1110,7 +1226,12 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
         return res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
       }
 
-      res.setHeader('Content-Type', asset.media.mimeType);
+      const normalizedMime = String(asset.media.mimeType || '').split(';', 1)[0].trim().toLowerCase();
+      const safeMime = SAFE_ANKI_MEDIA_MIMES.has(normalizedMime) ? normalizedMime : 'application/octet-stream';
+      res.setHeader('Content-Type', safeMime);
+      if (safeMime === 'application/octet-stream') {
+        res.setHeader('Content-Disposition', 'attachment');
+      }
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox;");
       res.setHeader('Cache-Control', 'private, max-age=86400');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1128,6 +1249,9 @@ export function createAnkiRouter(requireAuthMiddleware: any, repoFactory?: () =>
   router.delete('/media/:filename', requireAuthMiddleware, noteMutationLimiter, async (req: Request, res: Response) => {
     try {
       const user = (req as any).user;
+      if (!isSafeMediaParam(req.params.filename)) {
+        return res.status(400).json({ error: 'INVALID_FILENAME' });
+      }
       const repo = getRepo();
       const deleted = await repo.deleteMedia(user.userId, req.params.filename);
       if (!deleted) {

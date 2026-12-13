@@ -238,7 +238,7 @@ export class AnkiRenderer {
     if (!html) return '';
     return html.replace(/<img([^>]+?)src=["']([^"']+)["']([^>]*)>/gi, (match, prefix, src, suffix) => {
       const cleanSrc = src.trim();
-      if (cleanSrc.startsWith('data:') || cleanSrc.startsWith('http://') || cleanSrc.startsWith('https://') || cleanSrc.startsWith('/')) {
+      if (cleanSrc.startsWith('data:') || cleanSrc.startsWith('http://') || cleanSrc.startsWith('https://') || cleanSrc.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanSrc)) {
         return match;
       }
       return `<img${prefix}src="/api/anki/media/${encodeURIComponent(cleanSrc)}"${suffix}>`;
@@ -255,6 +255,15 @@ export class AnkiRenderer {
     deckName: string = ''
   ): RenderedCardContent {
     const template = notetype.templates[templateOrd] || notetype.templates[0];
+    if (!template) {
+      return {
+        questionHtml: '',
+        answerHtml: '',
+        css: notetype.css || '',
+        cardOrd: templateOrd,
+        tags: note.tags || [],
+      };
+    }
     const isCloze = notetype.kind === 'cloze';
     const clozeOrd = templateOrd + 1; // 1-indexed cloze ordinal
 
@@ -296,7 +305,7 @@ export class AnkiRenderer {
       // Handle standard fields: {{FieldName}}
       out = out.replace(/\{\{([^}#^/]+)\}\}/g, (m, key) => {
         const cleanKey = key.trim().toLowerCase();
-        if (cleanKey === 'tags') return (note.tags || []).join(' ');
+        if (cleanKey === 'tags') return AnkiRenderer.escapeHtml((note.tags || []).join(' '));
         if (cleanKey === 'deck') return AnkiRenderer.escapeHtml(deckName);
         if (cleanKey === 'subdeck') return AnkiRenderer.escapeHtml(deckName.split('::').pop() || deckName);
         if (cleanKey === 'frontside') return ''; // Handled separately for afmt

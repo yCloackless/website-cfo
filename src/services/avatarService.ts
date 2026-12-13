@@ -64,6 +64,10 @@ export function validateImageBuffer(buffer: Buffer, maxSizeBytes: number = MAX_A
  * Generates an unguessable unique filename in persistent data/avatars/.
  */
 export function saveUserAvatar(userId: string, buffer: Buffer, extension: string): string {
+  const safeExt = String(extension || '').toLowerCase();
+  if (!['jpg', 'png', 'webp'].includes(safeExt)) {
+    throw new Error('INVALID_AVATAR_EXTENSION');
+  }
   const uploadDir = path.join(process.cwd(), 'data', 'avatars');
   if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
@@ -71,10 +75,10 @@ export function saveUserAvatar(userId: string, buffer: Buffer, extension: string
 
   // Unguessable cryptographic filename: hash(userId + randomBytes)
   const safeHash = crypto.createHash('sha256').update(`${userId}-${crypto.randomBytes(16).toString('hex')}`).digest('hex').slice(0, 24);
-  const filename = `${safeHash}.${extension}`;
+  const filename = `${safeHash}.${safeExt}`;
   const filePath = path.join(uploadDir, filename);
 
-  fs.writeFileSync(filePath, buffer);
+  fs.writeFileSync(filePath, buffer, { mode: 0o600 });
   return `/avatars/${filename}`;
 }
 
@@ -89,6 +93,7 @@ export interface DecodedAvatarData {
  */
 export function decodeAvatarDataUrl(rawUrl: string | null | undefined): DecodedAvatarData | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
+  if (rawUrl.length > Math.ceil((MAX_AVATAR_SIZE_BYTES * 4) / 3) + 256) return null;
   const match = rawUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
   if (!match) return null;
 
@@ -115,7 +120,14 @@ export function decodeAvatarDataUrl(rawUrl: string | null | undefined): DecodedA
  */
 export function toPublicAvatarUrl(userId: string, rawAvatarUrl: string | null | undefined): string | null {
   if (!rawAvatarUrl || typeof rawAvatarUrl !== 'string') return null;
-  if (!rawAvatarUrl.startsWith('data:image/')) return rawAvatarUrl;
-  const version = crypto.createHash('sha256').update(rawAvatarUrl).digest('hex').slice(0, 10);
+  const trimmed = rawAvatarUrl.trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith('data:image/')) {
+    if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
+      return trimmed;
+    }
+    return null;
+  }
+  const version = crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 10);
   return `/api/user/avatar/${encodeURIComponent(userId)}?v=${version}`;
 }

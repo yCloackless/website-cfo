@@ -430,7 +430,15 @@ export class AnkiApkgService {
     notes: Array<{ deckName: string; notetypeName: string; fields: string[]; tags: string[] }>;
     mediaFiles: Array<{ filename: string; buffer: Buffer }>;
   }> {
-    const zip = await JSZip.loadAsync(apkgBuffer);
+    let zip: JSZip;
+    try {
+      zip = await JSZip.loadAsync(apkgBuffer);
+    } catch {
+      throw new Error('INVALID_APKG: invalid zip archive');
+    }
+    if (Object.keys(zip.files).length > 5000) {
+      throw new Error('INVALID_APKG: package contains too many zip entries');
+    }
     const colFile = zip.file('collection.anki2') || zip.file('collection.anki21');
 
     if (!colFile) {
@@ -462,6 +470,14 @@ export class AnkiApkgService {
       const parsedNotes: Array<{ deckName: string; notetypeName: string; fields: string[]; tags: string[] }> = [];
 
       try {
+        try { db.exec('PRAGMA trusted_schema = OFF;'); } catch {}
+        const requiredTables = db.prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('col', 'notes', 'cards')`
+        ).all() as Array<{ name: string }>;
+        if (requiredTables.length < 3) {
+          throw new Error('INVALID_APKG: required Anki tables missing');
+        }
+
         // Extract col metadata
         const colRow = db.prepare('SELECT models, decks FROM col LIMIT 1').get() as any;
         if (!colRow) {
@@ -471,38 +487,56 @@ export class AnkiApkgService {
         let modelsObj: Record<string, any> = {};
         let decksObj: Record<string, any> = {};
 
-        try { modelsObj = JSON.parse(colRow.models); } catch {}
-        try { decksObj = JSON.parse(colRow.decks); } catch {}
+        try {
+          const parsedModels = JSON.parse(colRow.models);
+          if (parsedModels && typeof parsedModels === 'object' && !Array.isArray(parsedModels)) {
+            modelsObj = parsedModels;
+          }
+        } catch {}
+        try {
+          const parsedDecksObj = JSON.parse(colRow.decks);
+          if (parsedDecksObj && typeof parsedDecksObj === 'object' && !Array.isArray(parsedDecksObj)) {
+            decksObj = parsedDecksObj;
+          }
+        } catch {}
 
         // Map deckId -> deckName
         const deckIdToName = new Map<number, string>();
 
+        let deckCount = 0;
         for (const [idStr, d] of Object.entries(decksObj)) {
+          if (++deckCount > 500) break;
+          if (!d || typeof d !== 'object') continue;
           const id = parseInt(idStr, 10);
-          const rawName = d.name || 'Default';
+          const rawName = typeof d.name === 'string' ? d.name : 'Default';
           const cleanName = rawName.replace(/[<>]/g, '').trim().slice(0, 80) || 'Default';
           deckIdToName.set(id, cleanName);
           if (cleanName !== 'Default') {
-            parsedDecks.push({ name: cleanName, description: (d.desc || '').slice(0, 500) });
+            const desc = typeof d.desc === 'string' ? d.desc.slice(0, 500) : '';
+            parsedDecks.push({ name: cleanName, description: desc });
           }
         }
 
         // Map modelId -> notetype details
         const modelIdToNotetype = new Map<number, any>();
 
+        let modelCount = 0;
         for (const [idStr, m] of Object.entries(modelsObj)) {
+          if (++modelCount > 200) break;
+          if (!m || typeof m !== 'object') continue;
           const id = parseInt(idStr, 10);
-          const fields = (m.flds || []).map((f: any) => f.name || 'Field');
-          const tmpl = (m.tmpls && m.tmpls[0]) || { qfmt: '{{Front}}', afmt: '{{FrontSide}}<hr>{{Back}}' };
+          const rawFields = Array.isArray(m.flds) ? m.flds.slice(0, 50) : [];
+          const fields = rawFields.map((f: any) => (typeof f?.name === 'string' ? f.name.slice(0, 80) : 'Field'));
+          const tmpl = (Array.isArray(m.tmpls) && m.tmpls[0]) || { qfmt: '{{Front}}', afmt: '{{FrontSide}}<hr>{{Back}}' };
           const kind: 'standard' | 'cloze' = m.type === 1 ? 'cloze' : 'standard';
 
           const ntInfo = {
-            name: m.name || 'Basic',
+            name: typeof m.name === 'string' ? m.name.slice(0, 80) : 'Basic',
             kind,
             fields,
-            qfmt: tmpl.qfmt || '',
-            afmt: tmpl.afmt || '',
-            css: m.css || '',
+            qfmt: typeof tmpl?.qfmt === 'string' ? tmpl.qfmt : '',
+            afmt: typeof tmpl?.afmt === 'string' ? tmpl.afmt : '',
+            css: typeof m.css === 'string' ? m.css : '',
           };
 
           modelIdToNotetype.set(id, ntInfo);
@@ -536,15 +570,17 @@ export class AnkiApkgService {
         try { db.close(); } catch {}
       }
 
-      // Extract media (safe whitelisted extensions only, max 150 files, max 10MB each)
+      // Extract media (safe whitelisted extensions only, max 150 files, max 5MB each, max 50MB total)
       const MAX_MEDIA_FILES = 150;
-      const MAX_MEDIA_FILE_BYTES = 10 * 1024 * 1024; // 10MB
+      const MAX_MEDIA_FILE_BYTES = 5 * 1024 * 1024; // 5MB
+      const MAX_TOTAL_MEDIA_BYTES = 50 * 1024 * 1024; // 50MB cumulative cap against zip bombs
       const ALLOWED_MEDIA_EXTS = new Set([
         '.jpg', '.jpeg', '.png', '.gif', '.webp',
         '.mp3', '.ogg', '.wav', '.m4a'
       ]);
 
       const mediaFiles: Array<{ filename: string; buffer: Buffer }> = [];
+      let totalMediaBytes = 0;
       const mediaEntry = zip.file('media');
 
       if (mediaEntry) {
@@ -555,22 +591,30 @@ export class AnkiApkgService {
             throw new Error('INVALID_APKG: media manifest exceeds maximum allowed size');
           }
           const mediaMapBuf = await this.readZipEntryBounded(mediaEntry, MAX_MEDIA_MANIFEST_BYTES);
-          const mediaMap: Record<string, string> = JSON.parse(mediaMapBuf.toString('utf8'));
+          const rawMediaMap = JSON.parse(mediaMapBuf.toString('utf8'));
+          if (!rawMediaMap || typeof rawMediaMap !== 'object' || Array.isArray(rawMediaMap)) {
+            throw new Error('INVALID_APKG: invalid media manifest');
+          }
+          const mediaMap = rawMediaMap as Record<string, unknown>;
 
           for (const [idxStr, originalFilename] of Object.entries(mediaMap)) {
-            if (mediaFiles.length >= MAX_MEDIA_FILES) break;
+            if (mediaFiles.length >= MAX_MEDIA_FILES || totalMediaBytes >= MAX_TOTAL_MEDIA_BYTES) break;
+            if (!/^\d+$/.test(idxStr)) continue;
             if (typeof originalFilename !== 'string') continue;
             const safeFilename = path.basename(originalFilename).replace(/[^a-zA-Z0-9._-]/g, '_');
-            if (!safeFilename || safeFilename.includes('..')) continue;
+            if (!safeFilename || safeFilename === '.' || safeFilename === '..' || safeFilename.startsWith('.') || safeFilename.includes('..')) continue;
             const ext = path.extname(safeFilename).toLowerCase();
             if (!ALLOWED_MEDIA_EXTS.has(ext)) continue;
 
             const assetFile = zip.file(idxStr);
             if (assetFile) {
               const declaredSize = Number((assetFile as any)._data?.uncompressedSize || 0);
-              if (declaredSize > MAX_MEDIA_FILE_BYTES) continue;
+              const remainingBudget = MAX_TOTAL_MEDIA_BYTES - totalMediaBytes;
+              const entryMax = Math.min(MAX_MEDIA_FILE_BYTES, remainingBudget);
+              if (declaredSize > entryMax) continue;
               try {
-                const buffer = await this.readZipEntryBounded(assetFile, MAX_MEDIA_FILE_BYTES);
+                const buffer = await this.readZipEntryBounded(assetFile, entryMax);
+                totalMediaBytes += buffer.length;
                 mediaFiles.push({ filename: safeFilename, buffer });
               } catch {
                 // Skip oversized or malformed media entry

@@ -115,7 +115,7 @@ const MALICIOUS_PATTERNS: Array<{ name: string; pattern: RegExp | Buffer }> = [
   },
   {
     name: 'EMBEDDED_HTML_SCRIPT_TAG',
-    pattern: /<\s*(script|iframe|object|embed|applet|html|form)[^>]*>/i,
+    pattern: /<\s*(script|iframe|object|embed|applet|html|form|svg)\b[^>]*>/i,
   },
   {
     name: 'PHP_CODE_INJECTION',
@@ -175,6 +175,7 @@ export class SecureUploadService {
     const rawFilename = (declaredFilename || '').trim();
     if (
       !rawFilename ||
+      rawFilename.length > 255 ||
       rawFilename.includes('\0') ||
       rawFilename.includes('..') ||
       rawFilename.includes('/') ||
@@ -272,7 +273,8 @@ export class SecureUploadService {
   public async scanForMalware(buffer: Buffer): Promise<MalwareScanResult> {
     // 1. Scan via ClamAV Socket se configurado via CLAMAV_HOST / CLAMAV_PORT
     const clamHost = process.env.CLAMAV_HOST;
-    const clamPort = process.env.CLAMAV_PORT ? parseInt(process.env.CLAMAV_PORT, 10) : 3310;
+    const rawClamPort = process.env.CLAMAV_PORT ? parseInt(process.env.CLAMAV_PORT, 10) : 3310;
+    const clamPort = Number.isInteger(rawClamPort) && rawClamPort >= 1 && rawClamPort <= 65535 ? rawClamPort : 3310;
 
     if (clamHost) {
       try {
@@ -517,7 +519,13 @@ export class SecureUploadService {
       return { authorized: false, error: 'Arquivo físico não encontrado no repositório seguro.' };
     }
 
-    const buffer = fs.readFileSync(resolvedFile);
+    const realVault = fs.realpathSync(resolvedVault);
+    const realFile = fs.realpathSync(resolvedFile);
+    if (!realFile.startsWith(realVault + path.sep) || !fs.lstatSync(resolvedFile).isFile()) {
+      return { authorized: false, error: 'Caminho de arquivo inválido.' };
+    }
+
+    const buffer = fs.readFileSync(realFile);
     return { authorized: true, file, buffer };
   }
 
@@ -589,6 +597,7 @@ export class SecureUploadService {
       const loadingTask = getDocument({
         data: new Uint8Array(buffer),
         useSystemFonts: false,
+        disableFontFace: true,
         stopAtErrors: true,
       });
       try {
@@ -618,12 +627,12 @@ export class SecureUploadService {
 
       client.connect(port, host, () => {
         client.write('zINSTREAM\0');
-        const chunkSize = 2048;
+        const chunkSize = 65536;
+        const sizeBuf = Buffer.alloc(4);
         for (let i = 0; i < buffer.length; i += chunkSize) {
           const chunk = buffer.subarray(i, i + chunkSize);
-          const sizeBuf = Buffer.alloc(4);
           sizeBuf.writeUInt32BE(chunk.length, 0);
-          client.write(sizeBuf);
+          client.write(Buffer.from(sizeBuf));
           client.write(chunk);
         }
         client.write(Buffer.from([0, 0, 0, 0]));
@@ -631,16 +640,19 @@ export class SecureUploadService {
 
       let response = '';
       client.on('data', (data) => {
-        response += data.toString('utf-8');
+        if (response.length < 8192) {
+          response += data.toString('utf-8').slice(0, 8192 - response.length);
+        }
       });
 
       client.on('end', () => {
         client.destroy();
-        if (response.includes('OK')) {
+        const cleaned = response.replace(/\0/g, '').trim();
+        if (/\bFOUND$/i.test(cleaned) || cleaned.includes(' FOUND')) {
+          const threat = cleaned.replace(/^stream:\s*/i, '').replace(/\s*FOUND.*$/i, '').trim();
+          resolve({ isClean: false, scanner: 'ClamAV', threatName: threat || 'MALWARE_FOUND' });
+        } else if (/^stream:\s*OK$/i.test(cleaned)) {
           resolve({ isClean: true, scanner: 'ClamAV' });
-        } else if (response.includes('FOUND')) {
-          const threat = response.replace(/^stream:\s*/, '').replace(/FOUND.*$/, '').trim();
-          resolve({ isClean: false, scanner: 'ClamAV', threatName: threat });
         } else {
           resolve(null);
         }
