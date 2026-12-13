@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Request, Response, NextFunction } from 'express';
 
 export interface TerminalSession {
@@ -27,9 +28,17 @@ export function createAuthMiddlewares(verifySession: VerifySession) {
     return null;
   }
   function authenticatedSession(req: Request): TerminalSession {
+    const normalizeRequestPath = (): string | null => {
+      const rawPath = String(req.originalUrl || req.url).split('?')[0];
+      let decoded = rawPath;
+      try { decoded = decodeURIComponent(rawPath); } catch { return null; }
+      if (decoded.includes('..') || decoded.includes('\\') || decoded.includes('\0')) return null;
+      return path.posix.normalize(decoded);
+    };
     const acceptsScope = (session: TerminalSession) => {
       if (session.authScope !== 'extension') return true;
-      const requestPath = String(req.originalUrl || req.url).split('?')[0];
+      const requestPath = normalizeRequestPath();
+      if (!requestPath) return false;
       return requestPath === '/api/timer'
         || requestPath.startsWith('/api/timer/')
         || requestPath === '/api/leveling/session';
@@ -42,18 +51,6 @@ export function createAuthMiddlewares(verifySession: VerifySession) {
     }
     const cookieSession = verifySession(cookieToken(req));
     if (cookieSession.valid && acceptsScope(cookieSession)) return cookieSession;
-    const requestPath = String(req.originalUrl || req.url).split('?')[0];
-    if (
-      req.method === 'GET'
-      && typeof req.query?.token === 'string'
-      && (requestPath === '/api/admin/realtime/stream' || requestPath.endsWith('/stream') || requestPath.endsWith('/events'))
-    ) {
-      const queryToken = req.query.token.trim();
-      if (queryToken && queryToken !== 'cookie') {
-        const querySession = verifySession(queryToken);
-        if (querySession.valid && acceptsScope(querySession)) return querySession;
-      }
-    }
     return { valid: false };
   }
   function requireAdminAuth(req: Request, res: Response, next: NextFunction) {

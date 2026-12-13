@@ -86,7 +86,10 @@ export function loginIdentifierProtection(
   next: NextFunction,
   resolveAccountKey?: (normalizedIdentifier: string) => string | undefined,
 ): void {
-  const normalizedIdentifier = normalizeAuthIdentifier(req.body?.email || req.body?.username);
+  const rawIdentifier = typeof req.body?.email === 'string' && req.body.email.trim()
+    ? req.body.email
+    : req.body?.username;
+  const normalizedIdentifier = normalizeAuthIdentifier(rawIdentifier);
   const identifier = normalizedIdentifier && (resolveAccountKey?.(normalizedIdentifier) || normalizedIdentifier);
   if (!identifier) return next();
 

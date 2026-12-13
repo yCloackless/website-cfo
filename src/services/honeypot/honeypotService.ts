@@ -38,6 +38,16 @@ interface DeduplicationEntry {
 }
 const deduplicationCache = new Map<string, DeduplicationEntry>();
 const DEDUP_WINDOW_MS = 10_000; // 10 segundos por par (ip_hash + rota)
+const MAX_DEDUP_ENTRIES = 10_000;
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 // Limpeza periódica da memória a cada 5 minutos
 setInterval(() => {
@@ -69,7 +79,9 @@ export class HoneypotService {
   public hashIp(ip: string): string {
     if (!ip) return 'unknown';
     const clean = ip.trim().replace(/^::ffff:/, '');
-    const salt = process.env.SESSION_SECRET || 'cfo_deception_telemetry_salt_2026';
+    const salt = process.env.SESSION_SECRET
+      || (process.env.NODE_ENV === 'production' ? '' : 'cfo_deception_telemetry_salt_2026');
+    if (!salt) throw new Error('SESSION_SECRET_REQUIRED_IN_PRODUCTION');
     return crypto.createHmac('sha256', salt).update(clean).digest('hex').slice(0, 32);
   }
 
@@ -77,11 +89,18 @@ export class HoneypotService {
    * Verifica se a requisição possui credenciais de pentest autorizado
    */
   public isAuthorizedPentest(req: Request, clientIp: string): boolean {
-    const allowlistKey = process.env.SECURITY_TEST_ALLOWLIST_KEY;
+    const allowlistKey = (process.env.SECURITY_TEST_ALLOWLIST_KEY || '').trim();
     const bypassHeader = req.headers['x-security-scan-bypass'];
 
-    if (allowlistKey && typeof bypassHeader === 'string' && bypassHeader.trim() === allowlistKey) {
-      return true;
+    if (allowlistKey && typeof bypassHeader === 'string') {
+      const supplied = bypassHeader.trim();
+      if (supplied) {
+        const expectedDigest = crypto.createHash('sha256').update(allowlistKey, 'utf8').digest();
+        const suppliedDigest = crypto.createHash('sha256').update(supplied, 'utf8').digest();
+        if (crypto.timingSafeEqual(expectedDigest, suppliedDigest)) {
+          return true;
+        }
+      }
     }
 
     const scannerIps = (process.env.SECURITY_SCANNER_ALLOWLIST_IPS || '')
@@ -183,11 +202,12 @@ export class HoneypotService {
 
     const ipHash = this.hashIp(clientIp);
     const requestPath = req.originalUrl || req.path;
+    const dedupPath = (req.path || String(requestPath).split('?')[0]).slice(0, 200);
     const method = req.method;
     const userAgent = String(req.headers['user-agent'] || 'Unknown').slice(0, 150);
 
-    // 2. Proteção contra DoS / Inundação de Telemetria (Deduplicação por IP, método, evento e rota)
-    const dedupKey = `${ipHash}:${method}:${eventType}:${requestPath}`;
+    // 2. Proteção contra DoS / Inundação de Telemetria (Deduplicação por IP, método, evento e rota normalizada)
+    const dedupKey = `${ipHash}:${method}:${eventType}:${dedupPath}`;
     const now = Date.now();
     const existing = deduplicationCache.get(dedupKey);
 
@@ -197,6 +217,16 @@ export class HoneypotService {
       // Retorna throttled silencioso sem inserir novo registro no banco a cada hit
       return { actionTaken: 'THROTTLED', isPentestBypass: false };
     } else {
+      if (deduplicationCache.size >= MAX_DEDUP_ENTRIES) {
+        for (const [k, v] of deduplicationCache) {
+          if (now - v.lastSeen > DEDUP_WINDOW_MS) deduplicationCache.delete(k);
+          if (deduplicationCache.size < MAX_DEDUP_ENTRIES) break;
+        }
+        if (deduplicationCache.size >= MAX_DEDUP_ENTRIES) {
+          const oldest = deduplicationCache.keys().next().value;
+          if (oldest) deduplicationCache.delete(oldest);
+        }
+      }
       deduplicationCache.set(dedupKey, { count: 1, firstSeen: now, lastSeen: now });
     }
 
@@ -209,7 +239,7 @@ export class HoneypotService {
     // Se deve invalidar sessão (usuário cadastrado tentando acessar rota decoy/admin interna)
     if (risk.shouldInvalidateSession && sessionId) {
       try {
-        this.sessionRepo.revokeSession(sessionId);
+        this.sessionRepo.revokeSessionById(sessionId);
         finalAction = 'SESSION_INVALIDATED';
       } catch (err) {
         console.error('[Honeypot] Erro ao revogar sessão de usuário:', err);
@@ -458,6 +488,12 @@ export class HoneypotService {
   }): string {
     const { title = 'Internal Administration Console', path, triggeredScare, controlledMessage } = options;
 
+    const safeTitle = escapeHtml(title);
+    const safePath = escapeHtml(path);
+    const safeControlledMessage = escapeHtml(
+      controlledMessage || 'Security monitoring triggered. This endpoint is a monitored defensive decoy.'
+    );
+
     if (triggeredScare) {
       return `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -540,7 +576,7 @@ export class HoneypotService {
   <div class="card">
     <span class="badge">MONITORED SECURITY ENDPOINT</span>
     <h1>Recurso de Segurança Monitorado</h1>
-    <p>${controlledMessage || 'Security monitoring triggered. This endpoint is a monitored defensive decoy.'}</p>
+    <p>${safeControlledMessage}</p>
     <div class="notice-box">
       <strong>Aviso Defensivo:</strong><br>
       Este endpoint não possui vínculos operacionais com o sistema de produção.
@@ -557,7 +593,7 @@ export class HoneypotService {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
+  <title>${safeTitle}</title>
   <meta name="robots" content="noindex, nofollow, noarchive">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -643,10 +679,10 @@ export class HoneypotService {
 <body>
   <div class="login-card">
     <div class="header">
-      <h2>${title}</h2>
+      <h2>${safeTitle}</h2>
       <p>Acesso restrito ao painel operacional interno</p>
     </div>
-    <form method="POST" action="${path}">
+    <form method="POST" action="${safePath}">
       <div class="form-group">
         <label for="identifier">Identificador / E-mail</label>
         <input type="text" id="identifier" name="identifier" autocomplete="off" required>

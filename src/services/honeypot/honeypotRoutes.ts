@@ -14,6 +14,32 @@ import { detectHoneytoken } from './honeytokens';
 
 export const honeypotRouter = Router();
 
+type HoneypotSessionResolver = (req: Request) => { userId?: string; sessionId?: string } | null;
+let sessionResolver: HoneypotSessionResolver | null = null;
+
+export function registerHoneypotSessionResolver(resolver: HoneypotSessionResolver): void {
+  sessionResolver = resolver;
+}
+
+function resolveActorIds(req: Request): { userId: string | null; sessionId: string | null } {
+  const existingUser = (req as any).user;
+  if (existingUser && (existingUser.userId || existingUser.id)) {
+    return {
+      userId: existingUser.userId || existingUser.id || null,
+      sessionId: existingUser.sessionId || (req as any).session?.id || null,
+    };
+  }
+  const resolved = sessionResolver?.(req);
+  return {
+    userId: resolved?.userId || null,
+    sessionId: resolved?.sessionId || null,
+  };
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
 // Body parsers com escopo exclusivo e limite estrito para rotas de formulário e payload de decoy
 const honeypotUrlencodedParser = express.urlencoded({ extended: false, limit: '16kb' });
 const honeypotJsonParser = express.json({ limit: '16kb' });
@@ -80,8 +106,11 @@ export function honeypotRateLimiter(req: Request, res: Response, next: NextFunct
 
   entry.count++;
   if (entry.count > 15) {
-    // Log temporário estruturado sem expor credenciais, tokens ou segredos
-    console.warn(`[RATE_LIMIT_TRIGGERED] Limiter: honeypot_perimeter | Method: ${req.method} | Path: ${req.path} | Status: 429 | IP: ${ip}`);
+    const maskedIp = ip.includes('.')
+      ? `${ip.split('.').slice(0, 2).join('.')}.x.x`
+      : (ip.includes(':') ? `${ip.split(':').filter(Boolean).slice(0, 2).join(':')}:…` : '[PROTECTED]');
+    // Log temporário estruturado sem expor credenciais, tokens, segredos ou IP completo
+    console.warn(`[RATE_LIMIT_TRIGGERED] Limiter: honeypot_perimeter | Method: ${req.method} | Path: ${req.path} | Status: 429 | IP: ${maskedIp}`);
     // Limita a 15 requisições por minuto nos endpoints honeypot
     return res.status(429).json({
       error: 'TOO_MANY_REQUESTS',
@@ -101,19 +130,19 @@ export function honeytokenDetectionMiddleware(req: Request, res: Response, next:
   // Ignora rota de health check
   if (req.path === '/api/health') return next();
 
-  // Inspeciona Authorization, X-API-Key, e query strings
+  // Inspeciona Authorization, X-API-Key, query strings e path (inclusive URL-encoded)
   const authHeader = String(req.headers['authorization'] || '');
   const apiKeyHeader = String(req.headers['x-api-key'] || req.headers['x-token'] || '');
   const queryString = JSON.stringify(req.query || {});
-  
-  const textToScan = `${authHeader} ${apiKeyHeader} ${queryString} ${req.path}`;
+  const decodedUrl = safeDecodeURIComponent(String(req.originalUrl || req.path || ''));
+
+  const textToScan = `${authHeader} ${apiKeyHeader} ${queryString} ${req.path} ${decodedUrl}`;
   const inspection = detectHoneytoken(textToScan);
 
   if (inspection.found) {
     const service = getHoneypotService();
     const clientIp = extractClientIp(req);
-    const userId = (req as any).user?.id || null;
-    const sessionId = (req as any).session?.id || null;
+    const { userId, sessionId } = resolveActorIds(req);
 
     service.recordEvent({
       req,
@@ -148,8 +177,7 @@ for (const resource of CANARY_RESOURCES) {
   honeypotRouter.all(resource, honeypotRateLimiter, (req: Request, res: Response) => {
     const service = getHoneypotService();
     const clientIp = extractClientIp(req);
-    const userId = (req as any).user?.id || null;
-    const sessionId = (req as any).session?.id || null;
+    const { userId, sessionId } = resolveActorIds(req);
 
     service.recordEvent({
       req,
@@ -185,8 +213,7 @@ for (const route of DECOY_UI_ROUTES) {
   honeypotRouter.get(route, honeypotRateLimiter, (req: Request, res: Response) => {
     const service = getHoneypotService();
     const clientIp = extractClientIp(req);
-    const userId = (req as any).user?.id || null;
-    const sessionId = (req as any).session?.id || null;
+    const { userId, sessionId } = resolveActorIds(req);
 
     service.recordEvent({
       req,
@@ -220,8 +247,7 @@ for (const route of DECOY_UI_ROUTES) {
   honeypotRouter.post(route, honeypotRateLimiter, honeypotUrlencodedParser, honeypotJsonParser, (req: Request, res: Response) => {
     const service = getHoneypotService();
     const clientIp = extractClientIp(req);
-    const userId = (req as any).user?.id || null;
-    const sessionId = (req as any).session?.id || null;
+    const { userId, sessionId } = resolveActorIds(req);
 
     // REGRA DE SEGURANÇA GSD: A senha NUNCA é lida, NUNCA é armazenada em plaintext ou hash.
     // Registra apenas que ocorreu a tentativa de login no honeypot com os metadados mínimos.
@@ -268,11 +294,10 @@ const DECOY_API_ROUTES = [
 ];
 
 for (const apiRoute of DECOY_API_ROUTES) {
-  honeypotRouter.all(apiRoute, honeypotRateLimiter, honeypotJsonParser, (req: Request, res: Response) => {
+  honeypotRouter.all([apiRoute, `${apiRoute}/*`], honeypotRateLimiter, honeypotJsonParser, (req: Request, res: Response) => {
     const service = getHoneypotService();
     const clientIp = extractClientIp(req);
-    const userId = (req as any).user?.id || null;
-    const sessionId = (req as any).session?.id || null;
+    const { userId, sessionId } = resolveActorIds(req);
 
     service.recordEvent({
       req,
