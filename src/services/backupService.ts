@@ -33,27 +33,44 @@ const DATA_DIR = path.join(process.cwd(), 'data');
 const BACKUP_MAGIC = Buffer.from('CFOB1'); // legado — mantido para leitura de backups antigos
 const BACKUP_MAGIC_V2 = Buffer.from('CFOB2'); // legado — AES-256-GCM com scrypt salt fixo
 const BACKUP_MAGIC_V3 = Buffer.from('CFOB3'); // atual — AES-256-GCM + scrypt(N=32768) + HKDF-SHA512 per-backup salt + AAD
+const MAX_BACKUP_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
 const backupMasterKeyCacheV3 = new Map<string, Buffer>();
 
+function getBackupSecrets(): string[] {
+  const secrets: string[] = [];
+  const pushUnique = (val?: string) => {
+    const trimmed = val?.trim();
+    if (trimmed && !secrets.includes(trimmed)) secrets.push(trimmed);
+  };
+  pushUnique(process.env.BACKUP_ENCRYPTION_KEY);
+  pushUnique(process.env.DATA_ENCRYPTION_KEY);
+  pushUnique(process.env.SESSION_SECRET);
+  if (secrets.length === 0) throw new Error('BACKUP_ENCRYPTION_KEY_REQUIRED');
+  for (const envName of ['BACKUP_ENCRYPTION_KEY_PREVIOUS', 'DATA_ENCRYPTION_KEY_PREVIOUS'] as const) {
+    const prev = process.env[envName];
+    if (prev) {
+      for (const item of prev.split(',')) pushUnique(item);
+    }
+  }
+  return secrets;
+}
+
 function getBackupSecret(): string {
-  const secret = process.env.BACKUP_ENCRYPTION_KEY || process.env.DATA_ENCRYPTION_KEY || process.env.SESSION_SECRET;
-  if (!secret) throw new Error('BACKUP_ENCRYPTION_KEY_REQUIRED');
-  return secret;
+  return getBackupSecrets()[0];
 }
 
 // KDF legada: sha256 direto — usada APENAS para descriptografar backups CFOB1 antigos
-function legacyBackupEncryptionKey(): Buffer {
-  return crypto.createHash('sha256').update(getBackupSecret()).digest();
+function legacyBackupEncryptionKey(secret: string = getBackupSecret()): Buffer {
+  return crypto.createHash('sha256').update(secret).digest();
 }
 
 // KDF v2: scrypt com salt de contexto fixo — usada para descriptografar CFOB2
-function backupEncryptionKeyV2(): Buffer {
-  return crypto.scryptSync(getBackupSecret(), 'cfo-backup-enc-v1', 32, { N: 16384, r: 8, p: 1 });
+function backupEncryptionKeyV2(secret: string = getBackupSecret()): Buffer {
+  return crypto.scryptSync(secret, 'cfo-backup-enc-v1', 32, { N: 16384, r: 8, p: 1 });
 }
 
 // KDF v3: scrypt (N=32768) para chave mestra + HKDF-SHA512 com salt aleatório de 32 bytes por backup
-function backupEncryptionKeyV3(salt: Buffer): Buffer {
-  const secret = getBackupSecret();
+function backupEncryptionKeyV3(salt: Buffer, secret: string = getBackupSecret()): Buffer {
   let master = backupMasterKeyCacheV3.get(secret);
   if (!master) {
     master = crypto.scryptSync(secret, 'cfo-backup-master-v3', 32, {
@@ -78,7 +95,20 @@ function encryptBackup(data: Buffer): Buffer {
   return Buffer.concat([BACKUP_MAGIC_V3, salt, iv, cipher.getAuthTag(), encrypted]);
 }
 
-function decryptBackup(data: Buffer): Buffer {
+function decryptWithCandidateSecrets(decryptFn: (secret: string) => Buffer): Buffer {
+  const secrets = getBackupSecrets();
+  let lastError: unknown;
+  for (const secret of secrets) {
+    try {
+      return decryptFn(secret);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('BACKUP_DECRYPT_FAILED');
+}
+
+function decryptBackup(data: Buffer, options?: { strictV3?: boolean }): Buffer {
   // Formato atual (CFOB3) — AES-256-GCM + per-backup salt + HKDF-SHA512 + AAD
   if (data.length >= BACKUP_MAGIC_V3.length + 32 + 12 + 16 && data.subarray(0, BACKUP_MAGIC_V3.length).equals(BACKUP_MAGIC_V3)) {
     const saltStart = BACKUP_MAGIC_V3.length;
@@ -88,28 +118,43 @@ function decryptBackup(data: Buffer): Buffer {
     const salt = data.subarray(saltStart, ivStart);
     const iv = data.subarray(ivStart, tagStart);
     const tag = data.subarray(tagStart, contentStart);
-    const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKeyV3(salt), iv);
-    decipher.setAAD(BACKUP_MAGIC_V3);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data.subarray(contentStart)), decipher.final()]);
+    const ciphertext = data.subarray(contentStart);
+    return decryptWithCandidateSecrets((secret) => {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKeyV3(salt, secret), iv);
+      decipher.setAAD(BACKUP_MAGIC_V3);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    });
   }
   // Formato legado (CFOB2) — scrypt salt fixo
   if (data.length >= BACKUP_MAGIC_V2.length + 12 + 16 && data.subarray(0, BACKUP_MAGIC_V2.length).equals(BACKUP_MAGIC_V2)) {
+    if (options?.strictV3) throw new Error('LEGACY_BACKUP_FORMAT_REQUIRES_MIGRATION');
     const ivStart = BACKUP_MAGIC_V2.length;
     const tagStart = ivStart + 12;
     const contentStart = tagStart + 16;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKeyV2(), data.subarray(ivStart, tagStart));
-    decipher.setAuthTag(data.subarray(tagStart, contentStart));
-    return Buffer.concat([decipher.update(data.subarray(contentStart)), decipher.final()]);
+    const iv = data.subarray(ivStart, tagStart);
+    const tag = data.subarray(tagStart, contentStart);
+    const ciphertext = data.subarray(contentStart);
+    return decryptWithCandidateSecrets((secret) => {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', backupEncryptionKeyV2(secret), iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    });
   }
   // Formato legado (CFOB1) — sha256 para compatibilidade retroativa
   if (data.length >= BACKUP_MAGIC.length + 12 + 16 && data.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)) {
+    if (options?.strictV3) throw new Error('LEGACY_BACKUP_FORMAT_REQUIRES_MIGRATION');
     const ivStart = BACKUP_MAGIC.length;
     const tagStart = ivStart + 12;
     const contentStart = tagStart + 16;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', legacyBackupEncryptionKey(), data.subarray(ivStart, tagStart));
-    decipher.setAuthTag(data.subarray(tagStart, contentStart));
-    return Buffer.concat([decipher.update(data.subarray(contentStart)), decipher.final()]);
+    const iv = data.subarray(ivStart, tagStart);
+    const tag = data.subarray(tagStart, contentStart);
+    const ciphertext = data.subarray(contentStart);
+    return decryptWithCandidateSecrets((secret) => {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', legacyBackupEncryptionKey(secret), iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    });
   }
   throw new Error('INVALID_BACKUP_FORMAT: magic header não reconhecido ou arquivo truncado (esperado CFOB1, CFOB2 ou CFOB3)');
 }
@@ -123,6 +168,10 @@ function backupPath(filename: string): string {
 
 function dataPath(name: string): string {
   if (!/^(?:(?:user-backups|avatars)\/)?[\w.-]+$/.test(name) || name.includes('..') || /-(?:wal|shm)$/.test(name)) throw new Error('INVALID_BACKUP_PATH');
+  const base = path.posix.basename(name);
+  if (base === '.' || base === '..' || base === '__proto__' || base === 'constructor' || base === 'prototype' || name === 'backups' || name.startsWith('backups/')) {
+    throw new Error('INVALID_BACKUP_PATH');
+  }
   const target = path.resolve(DATA_DIR, name);
   if (!target.startsWith(path.resolve(DATA_DIR) + path.sep)) throw new Error('INVALID_BACKUP_PATH');
   if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) throw new Error('INVALID_BACKUP_PATH');
@@ -173,7 +222,9 @@ export function loadBackupIndex(): BackupMetadata[] {
 function saveBackupIndex(list: BackupMetadata[]): void {
   try {
     ensureBackupDir();
-    fs.writeFileSync(BACKUP_INDEX_FILE, JSON.stringify(list, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    const staged = `${BACKUP_INDEX_FILE}.tmp`;
+    fs.writeFileSync(staged, JSON.stringify(list, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(staged, BACKUP_INDEX_FILE);
   } catch (err) {
     console.error('[Backup] Falha ao gravar índice de backups:', err);
   }
@@ -195,7 +246,7 @@ export function migrateLegacyBackups(): number {
       current.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC);
     const rawCompressed = isLegacyEncrypted
       ? decryptBackup(current)
-      : (zlib.gunzipSync(current), current); // valida e usa diretamente se plaintext
+      : (zlib.gunzipSync(current, { maxOutputLength: MAX_BACKUP_DECOMPRESSED_BYTES }), current); // valida e usa diretamente se plaintext
     const encrypted = encryptBackup(rawCompressed);
     const staged = `${filePath}.tmp`;
     fs.writeFileSync(staged, encrypted, { mode: 0o600 });
@@ -251,7 +302,10 @@ export async function createFullBackup(type: 'manual' | 'scheduled' = 'manual'):
         const userFiles = fs.readdirSync(fullPath);
         for (const uf of userFiles) {
           const relative = `${file}/${uf}`;
-          snapshot.files[relative] = await snapshotFile(dataPath(relative));
+          const safeTarget = dataPath(relative);
+          if (fs.lstatSync(safeTarget).isFile()) {
+            snapshot.files[relative] = await snapshotFile(safeTarget);
+          }
         }
       }
     } catch (e) {
@@ -345,11 +399,11 @@ export async function restoreBackup(filename: string): Promise<{ success: boolea
   }
 
   // 2. Descompressão e validação do JSON
-  const compressed = decryptBackup(fs.readFileSync(filePath));
-  const decompressed = zlib.gunzipSync(compressed).toString('utf-8');
+  const compressed = decryptBackup(fs.readFileSync(filePath), { strictV3: true });
+  const decompressed = zlib.gunzipSync(compressed, { maxOutputLength: MAX_BACKUP_DECOMPRESSED_BYTES }).toString('utf-8');
   const snapshot = JSON.parse(decompressed);
 
-  if (!snapshot.files || typeof snapshot.files !== 'object' || snapshot.metadata?.version !== '2.0.0' || snapshot.metadata?.encoding !== 'base64') {
+  if (!snapshot.files || typeof snapshot.files !== 'object' || Array.isArray(snapshot.files) || snapshot.metadata?.version !== '2.0.0' || snapshot.metadata?.encoding !== 'base64') {
     throw new Error(`Estrutura de dados corrompida dentro do backup.`);
   }
 
@@ -402,7 +456,7 @@ function applyRetentionPolicy(list: BackupMetadata[]): void {
 
   for (const del of toDelete) {
     try {
-      const p = path.join(BACKUP_DIR, del.filename);
+      const p = backupPath(del.filename);
       if (fs.existsSync(p)) fs.unlinkSync(p);
       if (fs.existsSync(`${p}.sha256`)) fs.unlinkSync(`${p}.sha256`);
       console.info(`[Backup] 🗑️ Backup antigo removido pela política de retenção: ${del.filename}`);

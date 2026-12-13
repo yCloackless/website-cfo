@@ -1,13 +1,49 @@
 const EXCLUDED_KEYS = new Set([
   'cfo_terminal_session', 'cfo_terminal_expires_at', 'cfo_terminal_user',
-  'cfo_terminal_role', 'cfo_can_access_notion', 'cfo_theme', 'cfo_sidebar_open', 'cfo_sidebar_collapsed',
+  'cfo_terminal_role', 'cfo_can_access_notion', 'cfo_can_access_ifrj', 'cfo_extension_token_v1',
+  'cfo_calendar_status', 'cfo_calendar_auth_success', 'cfo_cbmerj_google_calendar_user_email',
+  'cfo_cookie_consent', 'cfo_cookie_preferences',
+  'cfo_theme', 'cfo_sidebar_open', 'cfo_sidebar_collapsed',
   'million_game_active_v1', 'million_game_history_v1',
 ]);
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isInterfaceStateSyncAllowed(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem('cfo_cookie_preferences');
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.interfaceState === false) {
+      return false;
+    }
+  } catch {
+    // Ignore malformed preference JSON and default to allowed
+  }
+  return true;
+}
+
+function isSyncableKey(key: string): boolean {
+  return Boolean(
+    key &&
+    !FORBIDDEN_OBJECT_KEYS.has(key) &&
+    !EXCLUDED_KEYS.has(key) &&
+    (key.startsWith('cfo_') || key.includes('anki_'))
+  );
+}
+
+function buildAuthHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  return token === 'cookie'
+    ? { ...extra }
+    : { ...extra, Authorization: `Bearer ${token}` };
+}
 
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingValues: Record<string, string> = {};
 let hydratingState = false;
 let bridgeStarted = false;
+let syncEpoch = 0;
 
 function sessionToken(): string | null {
   return localStorage.getItem('cfo_terminal_session');
@@ -23,8 +59,7 @@ export function sanitizePendingPayload(
 ): Record<string, string> {
   const sanitized: Record<string, string> = {};
   for (const [key, value] of Object.entries(payload)) {
-    if (!key || EXCLUDED_KEYS.has(key) || typeof value !== 'string') continue;
-    if (!key.startsWith('cfo_') && !key.includes('anki_')) continue;
+    if (!isSyncableKey(key) || typeof value !== 'string') continue;
     if (value.length > maxEntryBytes) {
       console.warn(`[RemoteSync] Ignorando chave "${key}" (${value.length} chars > ${maxEntryBytes}) para evitar erro 413.`);
       continue;
@@ -62,8 +97,7 @@ function collectState(): Record<string, string> {
   const state: Record<string, string> = {};
   for (let i = 0; i < localStorage.length; i += 1) {
     const key = localStorage.key(i);
-    if (!key || EXCLUDED_KEYS.has(key)) continue;
-    if (!key.startsWith('cfo_') && !key.includes('anki_')) continue;
+    if (!key || !isSyncableKey(key)) continue;
     const value = localStorage.getItem(key);
     if (value !== null) state[key] = value;
   }
@@ -73,17 +107,24 @@ function collectState(): Record<string, string> {
 async function putState(): Promise<void> {
   const token = sessionToken();
   if (!token || !Object.keys(pendingValues).length) return;
+  if (!isInterfaceStateSyncAllowed()) {
+    pendingValues = {};
+    return;
+  }
+  const startEpoch = syncEpoch;
   const payload = sanitizePendingPayload(pendingValues);
   pendingValues = {};
   if (!Object.keys(payload).length) return;
 
   const batches = splitPayloadIntoBatches(payload);
   for (let i = 0; i < batches.length; i += 1) {
+    if (syncEpoch !== startEpoch) return;
     const batch = batches[i];
     try {
       const response = await fetch('/api/user/state', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ state: batch }),
       });
       if (!response.ok) {
@@ -94,6 +135,7 @@ async function putState(): Promise<void> {
         throw new Error(`REMOTE_STATE_SYNC_FAILED_${response.status}`);
       }
     } catch {
+      if (syncEpoch !== startEpoch) return;
       const remaining = batches.slice(i).reduce<Record<string, string>>((acc, item) => ({ ...acc, ...item }), {});
       pendingValues = { ...remaining, ...pendingValues };
       break;
@@ -110,6 +152,10 @@ export async function flushPendingSyncNow(): Promise<void> {
 }
 
 export function queuePersistentSync(values: Record<string, string> = {}): void {
+  if (!isInterfaceStateSyncAllowed()) {
+    pendingValues = {};
+    return;
+  }
   const cleanValues = sanitizePendingPayload(values);
   if (!Object.keys(cleanValues).length && !Object.keys(pendingValues).length) return;
   pendingValues = { ...pendingValues, ...cleanValues };
@@ -119,15 +165,21 @@ export function queuePersistentSync(values: Record<string, string> = {}): void {
 
 export async function hydratePersistentState(): Promise<void> {
   const token = sessionToken();
-  if (!token) return;
+  if (!token || !isInterfaceStateSyncAllowed()) return;
+  const startEpoch = syncEpoch;
   const localState = collectState();
   try {
-    const response = await fetch('/api/user/state', { headers: { Authorization: `Bearer ${token}` } });
+    const response = await fetch('/api/user/state', {
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
+    });
+    if (syncEpoch !== startEpoch) return;
     if (!response.ok) {
       queuePersistentSync(localState);
       return;
     }
     const data = await response.json();
+    if (syncEpoch !== startEpoch) return;
     const state = data?.state;
     if (!state || typeof state !== 'object' || Array.isArray(state)) {
       queuePersistentSync(localState);
@@ -137,22 +189,24 @@ export async function hydratePersistentState(): Promise<void> {
     hydratingState = true;
     try {
       for (const [key, value] of Object.entries(state)) {
-        if (typeof value === 'string' && !EXCLUDED_KEYS.has(key)) localStorage.setItem(key, value);
+        if (typeof value === 'string' && isSyncableKey(key)) localStorage.setItem(key, value);
       }
     } finally {
       hydratingState = false;
     }
     queuePersistentSync(localOnly);
   } catch {
+    if (syncEpoch !== startEpoch) return;
     queuePersistentSync(localState);
   }
 }
 
 export function clearPersistentStateCache(): void {
+  syncEpoch += 1;
   const keysToRemove: string[] = [];
   for (let i = 0; i < localStorage.length; i += 1) {
     const key = localStorage.key(i);
-    if (key && !EXCLUDED_KEYS.has(key) && (key.startsWith('cfo_') || key.includes('anki_'))) keysToRemove.push(key);
+    if (key && isSyncableKey(key)) keysToRemove.push(key);
   }
   keysToRemove.forEach((key) => localStorage.removeItem(key));
   pendingValues = {};
@@ -167,8 +221,9 @@ export function startPersistentStateSync(): void {
   bridgeStarted = true;
   const originalSetItem = localStorage.setItem.bind(localStorage);
   localStorage.setItem = (key: string, value: string) => {
-    originalSetItem(key, value);
-    if (!hydratingState && !EXCLUDED_KEYS.has(key) && (key.startsWith('cfo_') || key.includes('anki_'))) queuePersistentSync({ [key]: value });
+    const strValue = String(value);
+    originalSetItem(key, strValue);
+    if (!hydratingState && isSyncableKey(key)) queuePersistentSync({ [key]: strValue });
   };
   window.addEventListener('online', () => queuePersistentSync());
 }

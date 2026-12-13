@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { calculatePriorityScore, classifyPriority, weightedAverage, StudyPriority } from '../services/studentStudyPriority';
+import { decryptField, encryptField } from '../utils/storedJsonCrypto';
 
 type Db = any;
 type ProfileInput = Partial<{ displayName: string; institution: string; campus: string; course: string; schoolYear: string; className: string; shift: string; availableTimeJson: string; onboardingCompleted: boolean }>;
@@ -11,12 +12,109 @@ type EventInput = { eventType: string; title: string; eventDate: string; startTi
 const DEFAULT_SUBJECTS = ['Matemática', 'Física', 'Química', 'Biologia', 'Português', 'Literatura', 'Redação', 'História', 'Geografia', 'Filosofia', 'Sociologia', 'Inglês', 'Espanhol', 'Artes', 'Educação Física', 'Informática'];
 
 const isoNow = () => new Date().toISOString();
+const escapeLikePattern = (value: string): string => value.replace(/[\\%_]/g, '\\$&');
 const parseJson = <T>(value: unknown, fallback: T): T => { try { return value ? JSON.parse(String(value)) as T : fallback; } catch { return fallback; } };
-const rowProfile = (r: any) => r && ({ id: r.id, userId: r.user_id, displayName: r.display_name, institution: r.institution, campus: r.campus, course: r.course, schoolYear: r.school_year, className: r.class_name, shift: r.shift, availableTimeJson: r.available_time_json, onboardingCompleted: Boolean(r.onboarding_completed), createdAt: r.created_at, updatedAt: r.updated_at });
+const studyContext = (userId: string, scope: string, field: string) => `student_${scope}:${userId}:${field}`;
+const encryptStudyText = (value: string, userId: string, scope: string, field: string): string =>
+  value ? encryptField(value, studyContext(userId, scope, field)) : value;
+const encryptStudyNullable = (value: string | null | undefined, userId: string, scope: string, field: string): string | null =>
+  value == null ? null : (value ? encryptField(value, studyContext(userId, scope, field)) : value);
+const decryptStudyText = (raw: unknown, userId: string, scope: string, field: string, fallback = ''): string => {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    return decryptField(raw, studyContext(userId, scope, field));
+  } catch {
+    return fallback;
+  }
+};
+const decryptStudyNullable = (raw: unknown, userId: string, scope: string, field: string): string | null => {
+  if (raw == null) return null;
+  if (typeof raw !== 'string') return null;
+  if (!raw) return '';
+  try {
+    return decryptField(raw, studyContext(userId, scope, field));
+  } catch {
+    return null;
+  }
+};
+
+const rowProfile = (r: any) => {
+  if (!r) return r;
+  const userId = String(r.user_id || '');
+  return {
+    id: r.id,
+    userId: r.user_id,
+    displayName: decryptStudyText(r.display_name, userId, 'profile', 'display_name', ''),
+    institution: decryptStudyText(r.institution, userId, 'profile', 'institution', 'IFRJ'),
+    campus: decryptStudyNullable(r.campus, userId, 'profile', 'campus'),
+    course: decryptStudyNullable(r.course, userId, 'profile', 'course'),
+    schoolYear: decryptStudyNullable(r.school_year, userId, 'profile', 'school_year'),
+    className: decryptStudyNullable(r.class_name, userId, 'profile', 'class_name'),
+    shift: decryptStudyNullable(r.shift, userId, 'profile', 'shift'),
+    availableTimeJson: decryptStudyNullable(r.available_time_json, userId, 'profile', 'available_time_json'),
+    onboardingCompleted: Boolean(r.onboarding_completed),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+};
 const rowSubject = (r: any) => r && ({ id: r.id, userId: r.user_id, name: r.name, category: r.category, source: r.source, active: Boolean(r.active), createdAt: r.created_at, updatedAt: r.updated_at });
-const rowGrade = (r: any) => r && ({ id: r.id, userId: r.user_id, subjectId: r.subject_id, subjectName: r.subject_name, periodId: r.period_id, periodName: r.period_name, assessmentName: r.assessment_name, score: Number(r.score), weight: Number(r.weight), source: r.source, isUncertain: Boolean(r.is_uncertain), createdAt: r.created_at, updatedAt: r.updated_at });
-const rowExam = (r: any) => r && ({ id: r.id, userId: r.user_id, subjectId: r.subject_id, subjectName: r.subject_name, name: r.name, examDate: r.exam_date, examTime: r.exam_time, weight: Number(r.weight), targetGrade: r.target_grade == null ? null : Number(r.target_grade), topics: parseJson<string[]>(r.topics_json, []), notes: r.notes, room: r.room, status: r.status, createdAt: r.created_at, updatedAt: r.updated_at });
-const rowEvent = (r: any) => ({ id: r.id, userId: r.user_id, eventType: r.event_type, title: r.title, eventDate: r.event_date, startTime: r.start_time, endTime: r.end_time, examId: r.exam_id, notes: r.notes, createdAt: r.created_at, updatedAt: r.updated_at });
+const rowGrade = (r: any) => {
+  if (!r) return r;
+  const userId = String(r.user_id || '');
+  return {
+    id: r.id,
+    userId: r.user_id,
+    subjectId: r.subject_id,
+    subjectName: r.subject_name,
+    periodId: r.period_id,
+    periodName: r.period_name,
+    assessmentName: decryptStudyText(r.assessment_name, userId, 'grade', 'assessment_name', ''),
+    score: Number(r.score),
+    weight: Number(r.weight),
+    source: r.source,
+    isUncertain: Boolean(r.is_uncertain),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+};
+const rowExam = (r: any) => {
+  if (!r) return r;
+  const userId = String(r.user_id || '');
+  const topicsRaw = decryptStudyText(r.topics_json, userId, 'exam', 'topics', '[]');
+  return {
+    id: r.id,
+    userId: r.user_id,
+    subjectId: r.subject_id,
+    subjectName: r.subject_name,
+    name: decryptStudyText(r.name, userId, 'exam', 'name', ''),
+    examDate: r.exam_date,
+    examTime: r.exam_time,
+    weight: Number(r.weight),
+    targetGrade: r.target_grade == null ? null : Number(r.target_grade),
+    topics: parseJson<string[]>(topicsRaw, []),
+    notes: decryptStudyNullable(r.notes, userId, 'exam', 'notes'),
+    room: decryptStudyNullable(r.room, userId, 'exam', 'room'),
+    status: r.status,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+};
+const rowEvent = (r: any) => {
+  const userId = String(r.user_id || '');
+  return {
+    id: r.id,
+    userId: r.user_id,
+    eventType: r.event_type,
+    title: decryptStudyText(r.title, userId, 'event', 'title', ''),
+    eventDate: r.event_date,
+    startTime: r.start_time,
+    endTime: r.end_time,
+    examId: r.exam_id,
+    notes: decryptStudyNullable(r.notes, userId, 'event', 'notes'),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+};
 
 export const COLLEGE_PERIODS = [
   '1º Período',
@@ -192,7 +290,19 @@ export class StudentStudyRepository {
          school_year=excluded.school_year, class_name=excluded.class_name, shift=excluded.shift,
          available_time_json=excluded.available_time_json, onboarding_completed=excluded.onboarding_completed, updated_at=excluded.updated_at`
     ).run(
-      crypto.randomUUID(), userId, values.displayName, values.institution, values.campus, values.course, values.schoolYear, values.className, values.shift, values.availableTimeJson, values.onboardingCompleted ? '1' : '0', now, now
+      crypto.randomUUID(),
+      userId,
+      encryptStudyText(values.displayName, userId, 'profile', 'display_name'),
+      encryptStudyText(values.institution, userId, 'profile', 'institution'),
+      encryptStudyNullable(values.campus, userId, 'profile', 'campus'),
+      encryptStudyNullable(values.course, userId, 'profile', 'course'),
+      encryptStudyNullable(values.schoolYear, userId, 'profile', 'school_year'),
+      encryptStudyNullable(values.className, userId, 'profile', 'class_name'),
+      encryptStudyNullable(values.shift, userId, 'profile', 'shift'),
+      encryptStudyNullable(values.availableTimeJson, userId, 'profile', 'available_time_json'),
+      values.onboardingCompleted ? '1' : '0',
+      now,
+      now
     );
     return this.getProfile(userId);
   }
@@ -211,26 +321,145 @@ export class StudentStudyRepository {
 
   listGrades(userId: string): any[] { return (this.db.prepare('SELECT g.*, s.name AS subject_name, p.name AS period_name FROM student_grades g JOIN student_subjects s ON s.id=g.subject_id AND s.user_id=g.user_id LEFT JOIN student_academic_periods p ON p.id=g.period_id AND p.user_id=g.user_id WHERE g.user_id=? ORDER BY s.name, g.created_at DESC').all(userId) as any[]).map(rowGrade); }
   getGrade(userId: string, id: string): any { const r = this.db.prepare('SELECT g.*, s.name AS subject_name, p.name AS period_name FROM student_grades g JOIN student_subjects s ON s.id=g.subject_id AND s.user_id=g.user_id LEFT JOIN student_academic_periods p ON p.id=g.period_id AND p.user_id=g.user_id WHERE g.user_id=? AND g.id=?').get(userId, id); return rowGrade(r) || null; }
-  createGrade(userId: string, input: GradeInput): any { const subject = this.getSubject(userId, input.subjectId); if (!subject || !this.hasPeriod(userId, input.periodId)) return null; const id = crypto.randomUUID(); const now = isoNow(); this.db.prepare('INSERT INTO student_grades (id,user_id,subject_id,period_id,assessment_name,score,weight,source,is_uncertain,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id,userId,input.subjectId,input.periodId || null,input.assessmentName.trim().slice(0,120),input.score,input.weight ?? 1,input.source || 'manual',input.isUncertain ? '1' : '0',now,now); return this.getGrade(userId,id); }
-  updateGrade(userId: string, id: string, input: Partial<GradeInput>): any { const current = this.getGrade(userId,id); if (!current) return null; const subjectId = input.subjectId || current.subjectId; const periodId = input.periodId === undefined ? current.periodId : input.periodId; if (!this.getSubject(userId,subjectId) || !this.hasPeriod(userId, periodId)) return null; this.db.prepare('UPDATE student_grades SET subject_id=?, period_id=?, assessment_name=?, score=?, weight=?, source=?, is_uncertain=?, updated_at=? WHERE user_id=? AND id=?').run(subjectId,periodId,input.assessmentName === undefined ? current.assessmentName : String(input.assessmentName).trim().slice(0,120),input.score === undefined ? current.score : input.score,input.weight === undefined ? current.weight : input.weight,input.source || current.source,(input.isUncertain === undefined ? current.isUncertain : input.isUncertain) ? '1' : '0',isoNow(),userId,id); return this.getGrade(userId,id); }
+  createGrade(userId: string, input: GradeInput): any {
+    const subject = this.getSubject(userId, input.subjectId);
+    if (!subject || !this.hasPeriod(userId, input.periodId)) return null;
+    const id = crypto.randomUUID();
+    const now = isoNow();
+    const assessmentName = encryptStudyText(input.assessmentName.trim().slice(0, 120), userId, 'grade', 'assessment_name');
+    this.db.prepare('INSERT INTO student_grades (id,user_id,subject_id,period_id,assessment_name,score,weight,source,is_uncertain,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id, userId, input.subjectId, input.periodId || null, assessmentName, input.score, input.weight ?? 1, input.source || 'manual', input.isUncertain ? '1' : '0', now, now);
+    return this.getGrade(userId, id);
+  }
+  updateGrade(userId: string, id: string, input: Partial<GradeInput>): any {
+    const current = this.getGrade(userId, id);
+    if (!current) return null;
+    const subjectId = input.subjectId || current.subjectId;
+    const periodId = input.periodId === undefined ? current.periodId : input.periodId;
+    if (!this.getSubject(userId, subjectId) || !this.hasPeriod(userId, periodId)) return null;
+    const rawAssessmentName = input.assessmentName === undefined ? current.assessmentName : String(input.assessmentName).trim().slice(0, 120);
+    const assessmentName = encryptStudyText(rawAssessmentName, userId, 'grade', 'assessment_name');
+    this.db.prepare('UPDATE student_grades SET subject_id=?, period_id=?, assessment_name=?, score=?, weight=?, source=?, is_uncertain=?, updated_at=? WHERE user_id=? AND id=?').run(subjectId, periodId, assessmentName, input.score === undefined ? current.score : input.score, input.weight === undefined ? current.weight : input.weight, input.source || current.source, (input.isUncertain === undefined ? current.isUncertain : input.isUncertain) ? '1' : '0', isoNow(), userId, id);
+    return this.getGrade(userId, id);
+  }
   deleteGrade(userId: string, id: string): boolean { const result = this.db.prepare('DELETE FROM student_grades WHERE user_id=? AND id=?').run(userId,id); return Number(result.changes) > 0; }
 
   listExams(userId: string): any[] { return (this.db.prepare('SELECT e.*, s.name AS subject_name FROM student_exams e LEFT JOIN student_subjects s ON s.id=e.subject_id AND s.user_id=e.user_id WHERE e.user_id=? ORDER BY e.exam_date, e.exam_time').all(userId) as any[]).map(rowExam); }
   getExam(userId: string, id: string): any { const r = this.db.prepare('SELECT e.*, s.name AS subject_name FROM student_exams e LEFT JOIN student_subjects s ON s.id=e.subject_id AND s.user_id=e.user_id WHERE e.user_id=? AND e.id=?').get(userId,id); return rowExam(r) || null; }
-  createExam(userId: string, input: ExamInput): any { if (input.subjectId && !this.getSubject(userId,input.subjectId)) return null; const id=crypto.randomUUID(), now=isoNow(); this.db.prepare('INSERT INTO student_exams (id,user_id,subject_id,name,exam_date,exam_time,weight,target_grade,topics_json,notes,room,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,userId,input.subjectId || null,input.name.trim().slice(0,160),input.examDate,input.examTime || null,input.weight ?? 1,input.targetGrade ?? null,JSON.stringify((input.topics || []).slice(0,40).map((x) => String(x).slice(0,120))),input.notes ? String(input.notes).slice(0,2000) : null,input.room ? String(input.room).slice(0,120) : null,input.status || 'planned',now,now); return this.getExam(userId,id); }
-  updateExam(userId: string,id:string,input:Partial<ExamInput>):any { const current=this.getExam(userId,id); if(!current)return null; const subjectId=input.subjectId===undefined?current.subjectId:input.subjectId; if(subjectId&&!this.getSubject(userId,subjectId))return null; this.db.prepare('UPDATE student_exams SET subject_id=?,name=?,exam_date=?,exam_time=?,weight=?,target_grade=?,topics_json=?,notes=?,room=?,status=?,updated_at=? WHERE user_id=? AND id=?').run(subjectId,input.name===undefined?current.name:String(input.name).trim().slice(0,160),input.examDate||current.examDate,input.examTime===undefined?current.examTime:input.examTime,input.weight===undefined?current.weight:input.weight,input.targetGrade===undefined?current.targetGrade:input.targetGrade,JSON.stringify(input.topics===undefined?current.topics:input.topics),input.notes===undefined?current.notes:input.notes,input.room===undefined?current.room:input.room,input.status||current.status,isoNow(),userId,id); return this.getExam(userId,id); }
+  createExam(userId: string, input: ExamInput): any {
+    if (input.subjectId && !this.getSubject(userId, input.subjectId)) return null;
+    const id = crypto.randomUUID(), now = isoNow();
+    const name = encryptStudyText(input.name.trim().slice(0, 160), userId, 'exam', 'name');
+    const topicsJson = encryptStudyText(JSON.stringify((input.topics || []).slice(0, 40).map((x) => String(x).slice(0, 120))), userId, 'exam', 'topics');
+    const notes = encryptStudyNullable(input.notes ? String(input.notes).slice(0, 2000) : null, userId, 'exam', 'notes');
+    const room = encryptStudyNullable(input.room ? String(input.room).slice(0, 120) : null, userId, 'exam', 'room');
+    this.db.prepare('INSERT INTO student_exams (id,user_id,subject_id,name,exam_date,exam_time,weight,target_grade,topics_json,notes,room,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, userId, input.subjectId || null, name, input.examDate, input.examTime || null, input.weight ?? 1, input.targetGrade ?? null, topicsJson, notes, room, input.status || 'planned', now, now);
+    return this.getExam(userId, id);
+  }
+  updateExam(userId: string, id: string, input: Partial<ExamInput>): any {
+    const current = this.getExam(userId, id);
+    if (!current) return null;
+    const subjectId = input.subjectId === undefined ? current.subjectId : input.subjectId;
+    if (subjectId && !this.getSubject(userId, subjectId)) return null;
+    const rawName = input.name === undefined ? current.name : String(input.name).trim().slice(0, 160);
+    const rawTopics = (input.topics === undefined ? current.topics : input.topics).slice(0, 40).map((x: unknown) => String(x).slice(0, 120));
+    const rawNotes = input.notes === undefined ? current.notes : (input.notes == null ? null : String(input.notes).slice(0, 2000));
+    const rawRoom = input.room === undefined ? current.room : (input.room == null ? null : String(input.room).slice(0, 120));
+    const status = input.status && ['planned', 'completed', 'cancelled'].includes(input.status) ? input.status : current.status;
+    this.db.prepare('UPDATE student_exams SET subject_id=?,name=?,exam_date=?,exam_time=?,weight=?,target_grade=?,topics_json=?,notes=?,room=?,status=?,updated_at=? WHERE user_id=? AND id=?').run(
+      subjectId,
+      encryptStudyText(rawName, userId, 'exam', 'name'),
+      input.examDate || current.examDate,
+      input.examTime === undefined ? current.examTime : input.examTime,
+      input.weight === undefined ? current.weight : input.weight,
+      input.targetGrade === undefined ? current.targetGrade : input.targetGrade,
+      encryptStudyText(JSON.stringify(rawTopics), userId, 'exam', 'topics'),
+      encryptStudyNullable(rawNotes, userId, 'exam', 'notes'),
+      encryptStudyNullable(rawRoom, userId, 'exam', 'room'),
+      status,
+      isoNow(),
+      userId,
+      id
+    );
+    return this.getExam(userId, id);
+  }
   deleteExam(userId:string,id:string):boolean { const result=this.db.prepare('DELETE FROM student_exams WHERE user_id=? AND id=?').run(userId,id); return Number(result.changes)>0; }
 
-  listEvents(userId: string): any[] { return (this.db.prepare('SELECT * FROM student_calendar_events WHERE user_id=? ORDER BY event_date,start_time,title').all(userId) as any[]).map(rowEvent); }
-  createEvent(userId:string,input:EventInput):any { if(input.examId&&!this.getExam(userId,input.examId))return null; const id=crypto.randomUUID(),now=isoNow(); this.db.prepare('INSERT INTO student_calendar_events (id,user_id,event_type,title,event_date,start_time,end_time,exam_id,notes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id,userId,input.eventType,input.title.trim().slice(0,160),input.eventDate,input.startTime||null,input.endTime||null,input.examId||null,input.notes?String(input.notes).slice(0,2000):null,now,now); return rowEvent(this.db.prepare('SELECT * FROM student_calendar_events WHERE user_id=? AND id=?').get(userId,id)); }
+  listEvents(userId: string): any[] {
+    return (this.db.prepare('SELECT * FROM student_calendar_events WHERE user_id=? ORDER BY event_date,start_time').all(userId) as any[])
+      .map(rowEvent)
+      .sort((a, b) =>
+        String(a.eventDate || '').localeCompare(String(b.eventDate || '')) ||
+        String(a.startTime || '').localeCompare(String(b.startTime || '')) ||
+        String(a.title || '').localeCompare(String(b.title || ''))
+      );
+  }
+  createEvent(userId: string, input: EventInput): any {
+    if (input.examId && !this.getExam(userId, input.examId)) return null;
+    const id = crypto.randomUUID(), now = isoNow();
+    const title = encryptStudyText(input.title.trim().slice(0, 160), userId, 'event', 'title');
+    const notes = encryptStudyNullable(input.notes ? String(input.notes).slice(0, 2000) : null, userId, 'event', 'notes');
+    this.db.prepare('INSERT INTO student_calendar_events (id,user_id,event_type,title,event_date,start_time,end_time,exam_id,notes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id, userId, input.eventType, title, input.eventDate, input.startTime || null, input.endTime || null, input.examId || null, notes, now, now);
+    return rowEvent(this.db.prepare('SELECT * FROM student_calendar_events WHERE user_id=? AND id=?').get(userId, id));
+  }
   deleteEvent(userId:string,id:string):boolean { const result=this.db.prepare('DELETE FROM student_calendar_events WHERE user_id=? AND id=?').run(userId,id); return Number(result.changes)>0; }
 
-  listGoals(userId:string):any[] { const goals:any[]=this.db.prepare('SELECT * FROM student_goals WHERE user_id=? AND status=\'active\' ORDER BY created_at DESC').all(userId); return goals.map((g)=>({...g,id:g.id,userId:g.user_id,degree:g.degree,selectionSystem:g.selection_system,institutions:this.db.prepare('SELECT institution_name AS name,institution_code AS code,state,city FROM student_goal_institutions WHERE user_id=? AND goal_id=?').all(userId,g.id)})); }
-  createGoal(userId:string,input:{degree:string;selectionSystem:string;institutions?:Array<{name:string;code?:string;state?:string;city?:string}>}):any { const id=crypto.randomUUID(),now=isoNow(); this.db.prepare('INSERT INTO student_goals (id,user_id,degree,selection_system,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(id,userId,input.degree.trim().slice(0,160),input.selectionSystem.slice(0,60),now,now); for(const item of (input.institutions||[]).slice(0,20))this.db.prepare('INSERT INTO student_goal_institutions (id,user_id,goal_id,institution_name,institution_code,state,city) VALUES (?,?,?,?,?,?,?)').run(crypto.randomUUID(),userId,id,String(item.name).slice(0,160),item.code||null,item.state||null,item.city||null); return this.listGoals(userId).find((g)=>g.id===id); }
+  listGoals(userId: string): any[] {
+    const goals: any[] = this.db.prepare("SELECT * FROM student_goals WHERE user_id=? AND status='active' ORDER BY created_at DESC").all(userId);
+    return goals.map((g) => ({
+      ...g,
+      id: g.id,
+      userId: g.user_id,
+      degree: decryptStudyText(g.degree, userId, 'goal', 'degree', ''),
+      selectionSystem: g.selection_system,
+      institutions: (this.db.prepare('SELECT institution_name AS name,institution_code AS code,state,city FROM student_goal_institutions WHERE user_id=? AND goal_id=?').all(userId, g.id) as any[]).map((inst) => ({
+        name: decryptStudyText(inst.name, userId, 'goal_inst', 'name', ''),
+        code: inst.code ?? null,
+        state: decryptStudyNullable(inst.state, userId, 'goal_inst', 'state'),
+        city: decryptStudyNullable(inst.city, userId, 'goal_inst', 'city'),
+      })),
+    }));
+  }
+  createGoal(userId: string, input: { degree: string; selectionSystem: string; institutions?: Array<{ name: string; code?: string; state?: string; city?: string }> }): any {
+    const id = crypto.randomUUID(), now = isoNow();
+    const degree = encryptStudyText(input.degree.trim().slice(0, 160), userId, 'goal', 'degree');
+    this.db.prepare('INSERT INTO student_goals (id,user_id,degree,selection_system,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(id, userId, degree, input.selectionSystem.slice(0, 60), now, now);
+    for (const item of (input.institutions || []).slice(0, 20)) {
+      this.db.prepare('INSERT INTO student_goal_institutions (id,user_id,goal_id,institution_name,institution_code,state,city) VALUES (?,?,?,?,?,?,?)').run(
+        crypto.randomUUID(),
+        userId,
+        id,
+        encryptStudyText(String(item.name).slice(0, 160), userId, 'goal_inst', 'name'),
+        item.code || null,
+        encryptStudyNullable(item.state || null, userId, 'goal_inst', 'state'),
+        encryptStudyNullable(item.city || null, userId, 'goal_inst', 'city')
+      );
+    }
+    return this.listGoals(userId).find((g) => g.id === id);
+  }
 
   createReportCard(userId:string,fileId:string,periodId?:string|null):any { if (!this.hasPeriod(userId, periodId)) return null; const id=crypto.randomUUID(),now=isoNow(); this.db.prepare('INSERT INTO student_report_cards (id,user_id,file_id,period_id,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(id,userId,fileId,periodId||null,now,now); return {id,userId,fileId,periodId:periodId||null,status:'uploaded',createdAt:now}; }
-  saveAnalysis(userId:string,type:string,summary:string,structured:any):any { const id=crypto.randomUUID(),now=isoNow(); this.db.prepare('INSERT INTO student_ai_analyses (id,user_id,analysis_type,summary,structured_json,created_at) VALUES (?,?,?,?,?,?)').run(id,userId,type,summary.slice(0,4000),structured?JSON.stringify(structured):null,now); return {id,userId,type,summary,structured,createdAt:now}; }
-  listAnalyses(userId:string):any[] { return (this.db.prepare('SELECT id,user_id,analysis_type,summary,structured_json,created_at FROM student_ai_analyses WHERE user_id=? ORDER BY created_at DESC LIMIT 30').all(userId) as any[]).map((r)=>({id:r.id,userId:r.user_id,type:r.analysis_type,summary:r.summary,structured:parseJson(r.structured_json,null),createdAt:r.created_at})); }
+  saveAnalysis(userId: string, type: string, summary: string, structured: any): any {
+    const id = crypto.randomUUID(), now = isoNow();
+    const clippedSummary = summary.slice(0, 4000);
+    const storedSummary = encryptStudyText(clippedSummary, userId, 'analysis', 'summary');
+    const storedStructured = encryptStudyNullable(structured ? JSON.stringify(structured) : null, userId, 'analysis', 'structured');
+    this.db.prepare('INSERT INTO student_ai_analyses (id,user_id,analysis_type,summary,structured_json,created_at) VALUES (?,?,?,?,?,?)').run(id, userId, type, storedSummary, storedStructured, now);
+    return { id, userId, type, summary: clippedSummary, structured, createdAt: now };
+  }
+  listAnalyses(userId: string): any[] {
+    return (this.db.prepare('SELECT id,user_id,analysis_type,summary,structured_json,created_at FROM student_ai_analyses WHERE user_id=? ORDER BY created_at DESC LIMIT 30').all(userId) as any[]).map((r) => {
+      const uid = String(r.user_id || userId);
+      const rawStructured = decryptStudyNullable(r.structured_json, uid, 'analysis', 'structured');
+      return {
+        id: r.id,
+        userId: r.user_id,
+        type: r.analysis_type,
+        summary: decryptStudyText(r.summary, uid, 'analysis', 'summary', ''),
+        structured: parseJson(rawStructured, null),
+        createdAt: r.created_at,
+      };
+    });
+  }
 
   reserveAiRequest(userId:string,limits:{requests:number;reports?:number},isReport=false):boolean { const day=new Date().toISOString().slice(0,10); this.db.prepare('INSERT INTO student_ai_usage (user_id,usage_date) VALUES (?,?) ON CONFLICT(user_id,usage_date) DO NOTHING').run(userId,day); const column=isReport?'report_count':'request_count'; const max=isReport?(limits.reports??limits.requests):limits.requests; const result=this.db.prepare(`UPDATE student_ai_usage SET ${column}=${column}+1 WHERE user_id=? AND usage_date=? AND ${column} < ?`).run(userId,day,max); return Number(result.changes)>0; }
   usage(userId:string):any { const day=new Date().toISOString().slice(0,10); return this.db.prepare('SELECT request_count AS requests,report_count AS reports,input_tokens AS inputTokens,output_tokens AS outputTokens FROM student_ai_usage WHERE user_id=? AND usage_date=?').get(userId,day) || {requests:0,reports:0,inputTokens:0,outputTokens:0}; }
@@ -238,18 +467,18 @@ export class StudentStudyRepository {
   searchInstitutions(userId:string,query:string,limit=25,offset=0):any[] {
     void userId;
     this.ensureUniversitySeed();
-    const q = `%${(query || '').trim().slice(0, 80)}%`;
+    const q = `%${escapeLikePattern((query || '').trim().slice(0, 80))}%`;
     return this.db.prepare(
-      "SELECT id,name,acronym,mec_code AS mecCode,state,city,institution_type AS institutionType,administrative_category AS administrativeCategory,status FROM university_institutions WHERE status='active' AND (name LIKE ? OR acronym LIKE ? OR state LIKE ? OR city LIKE ?) ORDER BY (CASE WHEN acronym LIKE ? THEN 0 WHEN name LIKE ? THEN 1 ELSE 2 END), name LIMIT ? OFFSET ?"
+      "SELECT id,name,acronym,mec_code AS mecCode,state,city,institution_type AS institutionType,administrative_category AS administrativeCategory,status FROM university_institutions WHERE status='active' AND (name LIKE ? ESCAPE '\\' OR acronym LIKE ? ESCAPE '\\' OR state LIKE ? ESCAPE '\\' OR city LIKE ? ESCAPE '\\') ORDER BY (CASE WHEN acronym LIKE ? ESCAPE '\\' THEN 0 WHEN name LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END), name LIMIT ? OFFSET ?"
     ).all(q, q, q, q, q, q, Math.min(100, Math.max(1, limit)), Math.max(0, offset)) as any[];
   }
 
   searchCourses(userId:string,query:string,limit=25,offset=0):any[] {
     void userId;
     this.ensureUniversitySeed();
-    const q = `%${(query || '').trim().slice(0, 80)}%`;
+    const q = `%${escapeLikePattern((query || '').trim().slice(0, 80))}%`;
     return this.db.prepare(
-      "SELECT c.id,c.name,c.degree_type AS degreeType,c.modality,c.status,c.mec_code AS mecCode,i.id AS institutionId,i.name AS institutionName,i.acronym,i.state,i.city FROM university_courses c JOIN university_institutions i ON i.id=c.institution_id WHERE c.status='active' AND (c.name LIKE ? OR i.name LIKE ? OR i.acronym LIKE ?) ORDER BY (CASE WHEN c.name LIKE ? THEN 0 ELSE 1 END), c.name LIMIT ? OFFSET ?"
+      "SELECT c.id,c.name,c.degree_type AS degreeType,c.modality,c.status,c.mec_code AS mecCode,i.id AS institutionId,i.name AS institutionName,i.acronym,i.state,i.city FROM university_courses c JOIN university_institutions i ON i.id=c.institution_id WHERE c.status='active' AND (c.name LIKE ? ESCAPE '\\' OR i.name LIKE ? ESCAPE '\\' OR i.acronym LIKE ? ESCAPE '\\') ORDER BY (CASE WHEN c.name LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END), c.name LIMIT ? OFFSET ?"
     ).all(q, q, q, q, Math.min(100, Math.max(1, limit)), Math.max(0, offset)) as any[];
   }
 

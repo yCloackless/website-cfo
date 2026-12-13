@@ -4,7 +4,7 @@ const derivedDataKeyCacheV2 = new Map<string, Buffer>();
 const derivedMasterKeyCacheV3 = new Map<string, Buffer>();
 const ENCRYPTED_FIELD_PREFIX = 'enc:v3:';
 
-function getCandidateSecretsOptional(): string[] {
+function getPrimarySecretsOptional(): string[] {
   const candidates: string[] = [];
   const pushUnique = (val?: string) => {
     const trimmed = val?.trim();
@@ -16,10 +16,18 @@ function getCandidateSecretsOptional(): string[] {
   pushUnique(process.env.DATA_ENCRYPTION_KEY);
   pushUnique(process.env.SESSION_SECRET);
 
+  return candidates;
+}
+
+function getCandidateSecretsOptional(): string[] {
+  const candidates = getPrimarySecretsOptional();
   const previous = process.env.DATA_ENCRYPTION_KEY_PREVIOUS;
   if (previous) {
     for (const item of previous.split(',')) {
-      pushUnique(item);
+      const trimmed = item.trim();
+      if (trimmed && !candidates.includes(trimmed)) {
+        candidates.push(trimmed);
+      }
     }
   }
 
@@ -27,7 +35,15 @@ function getCandidateSecretsOptional(): string[] {
 }
 
 export function hasDataEncryptionKey(): boolean {
-  return getCandidateSecretsOptional().length > 0;
+  return getPrimarySecretsOptional().length > 0;
+}
+
+function getPrimarySecret(): string {
+  const primary = getPrimarySecretsOptional();
+  if (primary.length === 0) {
+    throw new Error('DATA_ENCRYPTION_KEY ou SESSION_SECRET e obrigatoria para persistir segredos');
+  }
+  return primary[0];
 }
 
 function getCandidateSecrets(): string[] {
@@ -85,7 +101,10 @@ function normalizeContext(context?: string): string {
 }
 
 export function encryptStoredJson(value: unknown, context: string = 'default'): string {
-  const [primarySecret] = getCandidateSecrets();
+  if (value === undefined) {
+    throw new Error('STORED_JSON_UNDEFINED_VALUE');
+  }
+  const primarySecret = getPrimarySecret();
   const safeContext = normalizeContext(context);
   const salt = crypto.randomBytes(32);
   const iv = crypto.randomBytes(12);
@@ -108,15 +127,19 @@ export function encryptStoredJson(value: unknown, context: string = 'default'): 
 export function decryptStoredJson<T>(
   raw: string,
   expectedContext?: string,
-  options?: { strictV3?: boolean; allowDefaultContextFallback?: boolean }
+  options?: { strictV3?: boolean; allowDefaultContextFallback?: boolean; allowLegacyPlaintext?: boolean }
 ): { value: T; legacy: boolean } {
   const parsed = JSON.parse(raw);
   const version = parsed?.version;
-  if (options?.strictV3 && version !== 3) {
+  const requireStrictV3 = Boolean(options?.strictV3 || process.env.REQUIRE_STRICT_V3_CRYPTO === 'true');
+  if (requireStrictV3 && version !== 3) {
     throw new Error('STORED_JSON_STRICT_V3_REQUIRED');
   }
   if (version !== 1 && version !== 2 && version !== 3) {
-    return { value: parsed as T, legacy: true };
+    if (options?.allowLegacyPlaintext === true && !requireStrictV3) {
+      return { value: parsed as T, legacy: true };
+    }
+    throw new Error('STORED_JSON_UNENCRYPTED_PAYLOAD_REJECTED');
   }
 
   if (typeof parsed.iv !== 'string' || typeof parsed.tag !== 'string' || typeof parsed.data !== 'string') {
@@ -135,8 +158,12 @@ export function decryptStoredJson<T>(
   let aadContext = 'default';
   let contextMigrated = false;
   if (version === 3) {
-    if (parsed.algorithm !== 'aes-256-gcm' || typeof parsed.salt !== 'string') {
-      throw new Error('Payload criptografado v3 inválido: algoritmo ou salt ausente.');
+    if (
+      parsed.algorithm !== 'aes-256-gcm' ||
+      (parsed.kdf !== undefined && parsed.kdf !== 'scrypt-hkdf-sha512') ||
+      typeof parsed.salt !== 'string'
+    ) {
+      throw new Error('Payload criptografado v3 inválido: algoritmo, kdf ou salt ausente.');
     }
     salt = Buffer.from(parsed.salt, 'base64');
     if (salt.length !== 32) {
@@ -195,10 +222,14 @@ export function encryptField(plaintext: string, context: string): string {
 
 /**
  * Decrypts a database text field encrypted with encryptField, transparently returning
- * legacy plaintext values untouched for backward compatibility.
+ * legacy plaintext values untouched unless strictV3 / REQUIRE_STRICT_V3_CRYPTO=true is set.
  */
-export function decryptField(stored: string, context: string): string {
-  if (!stored || !stored.startsWith(ENCRYPTED_FIELD_PREFIX)) {
+export function decryptField(stored: string, context: string, options?: { strictV3?: boolean }): string {
+  if (!stored) return stored;
+  if (!stored.startsWith(ENCRYPTED_FIELD_PREFIX)) {
+    if (options?.strictV3 || process.env.REQUIRE_STRICT_V3_CRYPTO === 'true') {
+      throw new Error('STORED_FIELD_STRICT_V3_REQUIRED');
+    }
     return stored;
   }
   const payload = stored.slice(ENCRYPTED_FIELD_PREFIX.length);

@@ -112,6 +112,9 @@ export function shiftISODate(dateStr: string, deltaDays: number): string {
   if (!isValidISODate(dateStr)) {
     throw new DiaryValidationError('INVALID_DATE', 'Data inválida. Use o formato YYYY-MM-DD.');
   }
+  if (!Number.isInteger(deltaDays)) {
+    throw new DiaryValidationError('INVALID_DATE', 'Deslocamento de data inválido.');
+  }
   const [year, month, day] = dateStr.split('-').map(Number);
   const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
   const y = String(shifted.getUTCFullYear()).padStart(4, '0');
@@ -470,6 +473,7 @@ export class DiaryRepository {
 
   public listAllForUser(userId: string, limit: number = 1000): DiaryEntry[] {
     const preferences = this.getLatestPreferences(userId);
+    const safeLimit = Number.isFinite(limit) ? Math.min(2000, Math.max(1, Math.trunc(limit))) : 1000;
     const rows = this.db
       .prepare(
         `SELECT id, user_id, entry_date, title, content, checklist_json, font_style, ink_color, created_at, updated_at
@@ -478,7 +482,7 @@ export class DiaryRepository {
          ORDER BY entry_date DESC
          LIMIT ?`
       )
-      .all(userId, Math.min(2000, Math.max(1, limit))) as any[];
+      .all(userId, safeLimit) as any[];
     return rows.map((row) => mapRowToEntry(row, preferences));
   }
 
