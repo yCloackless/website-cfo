@@ -8,6 +8,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { DatabaseSync } from 'node:sqlite';
 import { DatabaseService } from '../src/db/database';
@@ -243,7 +244,7 @@ test('examPdfStorage & ExamService: bounds gzip decompression and coordinates', 
   const svc = Object.create(ExamService.prototype) as ExamService;
   (svc as any).examQuestionRepo = { findById: () => ({ id: 'q1', examId: 'e1', questionNumber: 1 }) };
   (svc as any).examPaperRepo = { findById: () => ({ id: 'e1', fileId: 'f1' }) };
-  (svc as any).fileRepo = { findById: () => ({ id: 'f1', storagePath: path.resolve('package.json') }) };
+  (svc as any).fileRepo = { findById: () => ({ id: 'f1', storagePath: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json') }) };
 
   await assert.rejects(
     () => svc.cropQuestionSegment({

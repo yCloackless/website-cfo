@@ -55,6 +55,15 @@ files.push('diary_utils');
 files.push('math_engine');
 files.push('math_api');
 files.push('security_crypto_lgpd_audit');
+files.push(
+  'swarm_crypto_auditor',
+  'swarm_auth_server',
+  'swarm_db_auditor',
+  'swarm_routes_uploads',
+  'swarm_ai_integrations',
+  'swarm_frontend_xss',
+  'swarm_extension_infra'
+);
 files.splice(files.indexOf('exam_bank'), 0, 'board_intelligence');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(PATH|SYSTEMROOT|WINDIR|TEMP|TMP|HOME|USERPROFILE|COMSPEC|PATHEXT)$/i.test(key)));

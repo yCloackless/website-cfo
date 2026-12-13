@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   resolveAnkiMediaUrl,
   resolveHtmlMediaUrls,
@@ -68,7 +69,7 @@ test('resolveHtmlMediaUrls and sanitizeAnkiDisplayHtml handle unquoted img src a
 });
 
 test('TimerTab & CloudTimer enforce strict window.location.origin checks on postMessage', () => {
-  const root = process.cwd();
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const timerTab = fs.readFileSync(path.join(root, 'src/components/TimerTab.tsx'), 'utf8');
   const cloudTimer = fs.readFileSync(path.join(root, 'src/components/CloudTimer.tsx'), 'utf8');
 
@@ -82,7 +83,7 @@ test('TimerTab & CloudTimer enforce strict window.location.origin checks on post
 });
 
 test('LGPD & client-trust invariants are enforced in App, main, PrivacyPolicyModal, CookiePolicyModal, MyAccountModal, and firebaseAuth', () => {
-  const root = process.cwd();
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
   const mainTsx = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');
   const privacyModal = fs.readFileSync(path.join(root, 'src/components/PrivacyPolicyModal.tsx'), 'utf8');
