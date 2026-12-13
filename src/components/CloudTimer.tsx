@@ -153,7 +153,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
             type: 'TIMER_SYNC_FROM_WEB',
             payload: { ...data, serverOffset: serverOffsetRef.current },
           },
-          '*'
+          window.location.origin
         );
         try {
           document.dispatchEvent(
@@ -370,7 +370,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
     setTimerState(nextTimer);
     setDisplayMs(nextTimer.accumulatedTime);
     setRestDisplayMs(nextTimer.restAccumulatedMs);
-    window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: nextTimer }, '*');
+    window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: nextTimer }, window.location.origin);
 
     try {
       setIsSyncing(true);
@@ -386,7 +386,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       timerStateRef.current = data;
       setTimerState(data);
       if (typeof window !== 'undefined') {
-        window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, '*');
+        window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, window.location.origin);
       }
       if (typeof data.totalElapsedMs === 'number') {
         setDisplayMs(data.totalElapsedMs);
@@ -430,7 +430,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
     setTimerState(nextTimer);
     setDisplayMs(nextTimer.accumulatedTime);
     setRestDisplayMs(nextTimer.restAccumulatedMs);
-    window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: nextTimer }, '*');
+    window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: nextTimer }, window.location.origin);
 
     try {
       setIsSyncing(true);
@@ -447,7 +447,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       timerStateRef.current = data;
       setTimerState(data);
       if (typeof window !== 'undefined') {
-        window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, '*');
+        window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, window.location.origin);
       }
       setDisplayMs(typeof data.totalElapsedMs === 'number' ? data.totalElapsedMs : (data.accumulatedTime || 0));
       if (typeof data.totalRestMs === 'number') {
@@ -508,7 +508,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
             lastAction: 'reset',
           },
         },
-        '*'
+        window.location.origin
       );
     }
 
@@ -529,7 +529,7 @@ export const CloudTimer: React.FC<CloudTimerProps> = ({ onLogStudyTime, classNam
       timerStateRef.current = data;
       setTimerState(data);
       if (typeof window !== 'undefined') {
-        window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, '*');
+        window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload: { ...data, serverOffset: serverOffsetRef.current } }, window.location.origin);
       }
       setDisplayMs(0);
       setRestDisplayMs(0);

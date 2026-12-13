@@ -565,7 +565,7 @@ export const ErrorNotebookTab: React.FC<ErrorNotebookTabProps> = ({
           }}
           onDropDeck={(deck, targetParentId) => void moveDeckToParent(deck, targetParentId)}
           onExportDeck={(d) => {
-            window.open(`/api/anki/export-apkg?deckId=${encodeURIComponent(d.id)}`, '_blank');
+            window.open(`/api/anki/export-apkg?deckId=${encodeURIComponent(d.id)}`, '_blank', 'noopener,noreferrer');
             showToast?.(`Exportação do baralho "${d.name}" iniciada!`, 'success');
           }}
           onCreateSubdeck={(parentDeck) => {
@@ -625,7 +625,7 @@ export const ErrorNotebookTab: React.FC<ErrorNotebookTabProps> = ({
           onDeckUpdated={() => void fetchDecks()}
           onDeleteDeck={(d) => setDeckToDelete(d)}
           onExportDeck={(d) => {
-            window.open(`/api/anki/export-apkg?deckId=${encodeURIComponent(d.id)}`, '_blank');
+            window.open(`/api/anki/export-apkg?deckId=${encodeURIComponent(d.id)}`, '_blank', 'noopener,noreferrer');
             showToast?.(`Exportação do baralho "${d.name}" iniciada!`, 'success');
           }}
           showToast={showToast}

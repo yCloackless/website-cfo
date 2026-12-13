@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AppTheme } from '../types';
 import { Check, ClipboardList, PlayCircle, RefreshCw, Sparkles } from 'lucide-react';
+import { apiFetch } from '../services/apiFetch';
 
 type Revision = {
   id: string;
@@ -37,10 +38,6 @@ interface Release3StudyPanelProps {
   showToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
-const authHeaders = (): HeadersInit => ({
-  Authorization: `Bearer ${localStorage.getItem('cfo_terminal_session') || ''}`,
-});
-
 export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 'dark', showToast }) => {
   const dark = theme === 'dark';
   const [revisions, setRevisions] = useState<Revision[]>([]);
@@ -56,10 +53,9 @@ export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const headers = authHeaders();
       const [revisionResponse, recommendationResponse] = await Promise.all([
-        fetch('/api/student/revisions?dueOnly=true', { headers }),
-        fetch('/api/student/recommendations?limit=5', { headers }),
+        apiFetch('/api/student/revisions?dueOnly=true'),
+        apiFetch('/api/student/recommendations?limit=5'),
       ]);
       if (!revisionResponse.ok || !recommendationResponse.ok) throw new Error('STUDY_DATA_FAILED');
       const revisionData = await revisionResponse.json();
@@ -76,7 +72,7 @@ export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 
   useEffect(() => { void load(); }, [load]);
 
   const completeRevision = async (id: string) => {
-    const response = await fetch(`/api/student/revisions/${id}/complete`, { method: 'POST', headers: authHeaders() });
+    const response = await apiFetch(`/api/student/revisions/${id}/complete`, { method: 'POST' });
     if (!response.ok) {
       showToast?.('Não foi possível concluir a revisão.', 'error');
       return;
@@ -88,9 +84,9 @@ export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 
   const createSimulation = async (mode: 'TRADITIONAL' | 'ADAPTIVE') => {
     setCreating(true);
     try {
-      const response = await fetch('/api/student/simulations', {
+      const response = await apiFetch('/api/student/simulations', {
         method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode, count: 10 }),
       });
       if (!response.ok) throw new Error('SIMULATION_FAILED');
@@ -110,7 +106,7 @@ export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 
   const createReinforcement = async (questionIds: string[]) => {
     setCreating(true);
     try {
-      const response = await fetch('/api/student/simulations/reinforcement', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ questionIds }) });
+      const response = await apiFetch('/api/student/simulations/reinforcement', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ questionIds }) });
       if (!response.ok) throw new Error('REINFORCEMENT_FAILED');
       const data = await response.json();
       setSimulation(data.simulation || null);
@@ -130,21 +126,21 @@ export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 
     if (!question || !selectedOption || submitting) return;
     setSubmitting(true);
     try {
-      const response = await fetch('/api/student/question-attempts', {
+      const response = await apiFetch('/api/student/question-attempts', {
         method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ questionId: question.id, selectedOption, simulationId: simulation.id }),
       });
       if (!response.ok) throw new Error('ATTEMPT_FAILED');
       const result = await response.json();
       setAnswerResults((current) => [...current, { questionId: question.id, discipline: question.discipline, topic: question.topic, isCorrect: Boolean(result.isCorrect) }]);
       if (questionIndex + 1 >= (simulation?.questions?.length || 0)) {
-        const finish = await fetch(`/api/student/simulations/${simulation.id}/status`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'COMPLETED' }) });
+        const finish = await apiFetch(`/api/student/simulations/${simulation.id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'COMPLETED' }) });
         if (finish.ok) setSimulation((await finish.json()).simulation || simulation);
         showToast?.('Simulado concluído e desempenho registrado.', 'success');
       } else {
         if (simulation.mode === 'ADAPTIVE') {
-          const adaptResponse = await fetch(`/api/student/simulations/${simulation.id}/adapt`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ answeredQuestionId: question.id, isCorrect: Boolean(result.isCorrect) }) });
+          const adaptResponse = await apiFetch(`/api/student/simulations/${simulation.id}/adapt`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answeredQuestionId: question.id, isCorrect: Boolean(result.isCorrect) }) });
           if (adaptResponse.ok) setSimulation((await adaptResponse.json()).simulation || simulation);
         }
         setQuestionIndex((index) => index + 1);
@@ -159,7 +155,7 @@ export const Release3StudyPanel: React.FC<Release3StudyPanelProps> = ({ theme = 
 
   const startSimulation = async () => {
     if (!simulation || simulation.status !== 'CREATED') return;
-    const response = await fetch(`/api/student/simulations/${simulation.id}/status`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'IN_PROGRESS' }) });
+    const response = await apiFetch(`/api/student/simulations/${simulation.id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'IN_PROGRESS' }) });
     if (response.ok) setSimulation((await response.json()).simulation || simulation);
   };
 

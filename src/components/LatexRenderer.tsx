@@ -365,15 +365,17 @@ function renderFormattedText(rawText: string, baseKey = 'fmt'): React.ReactNode[
       if (imgMatch) {
         const rawSrc = imgMatch[1].trim();
         const resolvedSrc = resolveAnkiMediaUrl(rawSrc);
-        nodes.push(
-          <img
-            key={`${baseKey}-${keyCounter++}`}
-            src={resolvedSrc}
-            alt="Imagem do Flashcard"
-            className="max-w-full max-h-96 rounded-xl my-2 border border-zinc-800 object-contain shadow-md mx-auto block"
-            loading="lazy"
-          />
-        );
+        if (resolvedSrc) {
+          nodes.push(
+            <img
+              key={`${baseKey}-${keyCounter++}`}
+              src={resolvedSrc}
+              alt="Imagem do Flashcard"
+              className="max-w-full max-h-96 rounded-xl my-2 border border-zinc-800 object-contain shadow-md mx-auto block"
+              loading="lazy"
+            />
+          );
+        }
         currentIndex += imgMatch[0].length;
         continue;
       }

@@ -42,6 +42,7 @@ import {
   saveAutoSpacedRevisionsEnabled,
 } from './services/storageService';
 import { loadBizuItems, initBizuStorageAsync, subscribeBizuItems } from './utils/bizuarioStorage';
+import { safeExternalHttpUrl } from './utils/mediaUrl';
 const getFirebaseAuthService = () => import('./services/firebaseAuth');
 import {
   syncStudySessionAndRevisions,
@@ -168,7 +169,8 @@ export default function App() {
   const [switchStepUpError, setSwitchStepUpError] = useState('');
 
   const isImpersonating = typeof window !== 'undefined' && Boolean(sessionStorage.getItem('cfo_admin_original_session'));
-  const isCurrentAdmin = userProfile?.role === 'admin' || localStorage.getItem('cfo_terminal_role') === 'admin';
+  const effectiveRole = userProfile?.role || localStorage.getItem('cfo_terminal_role') || '';
+  const isCurrentAdmin = effectiveRole === 'admin';
 
   // 🛡️ Monitoramento de Segurança e Auditoria (Admin)
   const [isAdminSecurityOpen, setIsAdminSecurityOpen] = useState(false);
@@ -179,9 +181,7 @@ export default function App() {
   const [activeAlertPopup, setActiveAlertPopup] = useState<NotificationItem | null>(null);
   const [notificationLoadError, setNotificationLoadError] = useState<string | null>(null);
 
-  const canViewSecurityAlertIp = userProfile?.role === 'admin'
-    || userProfile?.role === 'support'
-    || ['admin', 'support'].includes(localStorage.getItem('cfo_terminal_role') || '');
+  const canViewSecurityAlertIp = effectiveRole === 'admin' || effectiveRole === 'support';
 
   const unreadNotificationsCount = useMemo(
     () => notifications.filter((n) => !n.isRead).length,
@@ -386,6 +386,8 @@ export default function App() {
           if (isMounted) {
             setIsTerminalUnlocked(true);
             localStorage.setItem('cfo_terminal_session', 'cookie');
+            if (data.username) localStorage.setItem('cfo_terminal_user', String(data.username));
+            if (data.role) localStorage.setItem('cfo_terminal_role', String(data.role));
             if (data.expiresAt) localStorage.setItem('cfo_terminal_expires_at', String(data.expiresAt));
             if (data.canAccessNotion !== undefined) {
               setCanAccessNotion(Boolean(data.canAccessNotion));
@@ -490,6 +492,12 @@ export default function App() {
     localStorage.removeItem('cfo_can_access_notion');
     localStorage.removeItem('cfo_can_access_ifrj');
     localStorage.removeItem('cfo_calendar_status');
+    localStorage.removeItem('cfo_calendar_auth_success');
+    localStorage.removeItem('cfo_cbmerj_google_calendar_user_email');
+    localStorage.removeItem('cfo_ai_analysis');
+    localStorage.removeItem('cfo_ai_source');
+    localStorage.removeItem('cfo_ai_updated');
+    try { sessionStorage.removeItem('cfo_math_chat_history_v1'); } catch {}
     clearPersistentStateCache();
     setIsPersistentStateReady(false);
     setBackendCalendar({
@@ -2230,7 +2238,10 @@ export default function App() {
               setCurrentCycle(newCycle);
               setCyclesHistory(getCyclesHistory());
               setRevisions(loadRevisions());
-              const target = (location.state as any)?.from?.pathname || '/cronograma';
+              const rawFrom = (location.state as any)?.from?.pathname;
+              const target = typeof rawFrom === 'string' && rawFrom.startsWith('/') && !rawFrom.startsWith('//')
+                ? rawFrom
+                : '/cronograma';
               navigate(target, { replace: true });
             }}
             onBackToLanding={() => {
@@ -2349,9 +2360,9 @@ export default function App() {
               Google Agenda conectado, mas requer ativação da <strong>Google Calendar API</strong> no Google Cloud.
             </span>
           </div>
-          {backendCalendar.enableUrl && (
+          {safeExternalHttpUrl(backendCalendar.enableUrl) && (
             <a
-              href={backendCalendar.enableUrl}
+              href={safeExternalHttpUrl(backendCalendar.enableUrl)}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-xs transition-colors shrink-0"
@@ -2369,7 +2380,7 @@ export default function App() {
         userProfile={userProfile}
         onOpenAccount={() => navigate('/perfil')}
         onOpenSettings={() => navigate('/configuracoes')}
-        isAdmin={userProfile?.role === 'admin' || localStorage.getItem('cfo_terminal_role') === 'admin'}
+        isAdmin={isCurrentAdmin}
         onOpenAdminSecurity={() => navigate('/admin')}
         hasCalendarAccess={isCalendarLinked}
         isCalendarApiDisabled={backendCalendar.connected && backendCalendar.apiOperational === false}

@@ -62,17 +62,16 @@ export const getStoredAccessToken = (): string | null => {
 export const persistAccessToken = (
   token: string,
   expiresInSeconds: number = 3600,
-  email?: string
+  _email?: string
 ) => {
   cachedAccessToken = token;
   try {
     // OAuth access tokens remain memory-only; the refresh token is kept by the
     // encrypted backend session instead of JavaScript-readable web storage.
+    // Email PII is not stored in localStorage.
     localStorage.removeItem(STORAGE_TOKEN_KEY);
     localStorage.removeItem(STORAGE_EXPIRY_KEY);
-    if (email) {
-      localStorage.setItem(STORAGE_EMAIL_KEY, email);
-    }
+    localStorage.removeItem(STORAGE_EMAIL_KEY);
   } catch (e) {
     console.warn('Falha ao persistir token no armazenamento local:', e);
   }

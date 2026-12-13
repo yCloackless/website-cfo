@@ -33,6 +33,7 @@ import {
 import { BizuItem, Subject, AppTheme } from '../types';
 import { addBizuItem, updateBizuItem, deleteBizuItem, saveBizuItems } from '../utils/bizuarioStorage';
 import { compressImageFile, compressBase64Image } from '../utils/imageCompressor';
+import { safeImageUrl } from '../utils/mediaUrl';
 import { Latex } from './LatexRenderer';
 
 // Quick subjects and topics based on CFO CBMERJ high-yield statistics
@@ -1036,11 +1037,13 @@ export const BizuarioTab: React.FC<BizuarioTabProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
           {filteredBizus.map((bizu) => {
             const isBizuExpanded = expandedBizuIds.has(bizu.id);
-            const bizuImages = (bizu.imageUrls && bizu.imageUrls.length > 0)
+            const bizuImages = ((bizu.imageUrls && bizu.imageUrls.length > 0)
               ? bizu.imageUrls
               : bizu.imageUrl
               ? [bizu.imageUrl]
-              : [];
+              : [])
+              .map((img) => safeImageUrl(img, { allowSvgDataUrl: true }))
+              .filter(Boolean);
             const currentImgIdx = activeCardImageIndex[bizu.id] ?? 0;
             const currentActiveImg = bizuImages[currentImgIdx] || bizuImages[0];
 
@@ -2180,11 +2183,13 @@ export const BizuarioTab: React.FC<BizuarioTabProps> = ({
             {/* Modal Body */}
             <div className="p-6 overflow-y-auto space-y-6 scrollbar-thin">
               {/* Optional Diagram Thumbnail */}
-              {viewingNotesBizu.imageUrl && (
+              {safeImageUrl(viewingNotesBizu.imageUrl, { allowSvgDataUrl: true }) && (
                 <div
                   onClick={() => {
+                    const safeUrl = safeImageUrl(viewingNotesBizu.imageUrl, { allowSvgDataUrl: true });
+                    if (!safeUrl) return;
                     setViewingImage({
-                      url: viewingNotesBizu.imageUrl!,
+                      url: safeUrl,
                       title: viewingNotesBizu.title,
                       subject: viewingNotesBizu.subjectName,
                     });
@@ -2195,7 +2200,7 @@ export const BizuarioTab: React.FC<BizuarioTabProps> = ({
                   }`}
                 >
                   <img
-                    src={viewingNotesBizu.imageUrl}
+                    src={safeImageUrl(viewingNotesBizu.imageUrl, { allowSvgDataUrl: true })}
                     alt={viewingNotesBizu.title}
                     referrerPolicy="no-referrer"
                     className="w-full max-h-60 object-contain mx-auto transition-transform group-hover:scale-[1.02]"

@@ -22,6 +22,7 @@ import {
   RevisionCycleKey,
 } from "../types";
 import { checkinRevision, fetchNotionRevisoes } from "../services/notionService";
+import { safeExternalHttpUrl } from "../utils/mediaUrl";
 import { getNextCycleLabelAfter, getNextPendingNotionCycle } from "../utils/notionRevisions";
 
 /**
@@ -1360,11 +1361,11 @@ export const NotionCalendar: React.FC<NotionCalendarProps> = ({
                 <span>Revisões • Notion</span>
               </div>
               <div className="flex items-center gap-1.5">
-                {activeItemModal.url && (
+                {safeExternalHttpUrl(activeItemModal.url) && (
                   <a
-                    href={activeItemModal.url}
+                    href={safeExternalHttpUrl(activeItemModal.url)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
                       isDark
                         ? "text-white/70 hover:text-white hover:bg-white/[0.08]"

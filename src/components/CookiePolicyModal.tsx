@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Cookie, ShieldCheck, Check, Settings2, Info } from 'lucide-react';
 import { AppAppearance, AppTheme } from '../types';
+import { apiFetch } from '../services/apiFetch';
 
 interface CookiePolicyModalProps {
   isOpen: boolean;
@@ -51,16 +52,29 @@ export const CookiePolicyModal: React.FC<CookiePolicyModalProps> = ({
         version: '1.0',
       }));
 
-      // Também sincroniza com backend se autenticado
-      await fetch('/api/privacy/consent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          category: 'preferences',
-          status: preferences.interfaceState ? 'granted' : 'revoked',
-          policyVersion: '1.0',
+      window.dispatchEvent(new CustomEvent('cfo-cookie-preferences-updated', { detail: preferences }));
+
+      // Também sincroniza preferências e analytics com backend se autenticado
+      await Promise.allSettled([
+        apiFetch('/api/privacy/consent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            category: 'preferences',
+            status: preferences.interfaceState ? 'granted' : 'revoked',
+            policyVersion: '1.0',
+          }),
         }),
-      }).catch(() => {});
+        apiFetch('/api/privacy/consent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            category: 'analytics',
+            status: preferences.analytics ? 'granted' : 'revoked',
+            policyVersion: '1.0',
+          }),
+        }),
+      ]);
 
       setSavedSuccess(true);
       setTimeout(() => {

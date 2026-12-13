@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   X,
   RotateCcw,
@@ -29,7 +29,7 @@ import {
 } from '../../services/anki/ankiTypes';
 import { ClozeLatexCard } from '../flashcards/ClozeLatexCard';
 import { apiFetch } from '../../services/apiFetch';
-import { resolveAnkiMediaUrl, resolveHtmlMediaUrls } from '../../utils/mediaUrl';
+import { resolveAnkiMediaUrl, sanitizeAnkiDisplayHtml } from '../../utils/mediaUrl';
 
 interface AnkiReviewPlayerProps {
   deckId?: string;
@@ -54,7 +54,6 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
 
   // Active card rendered content & interval previews
   const [renderedContent, setRenderedContent] = useState<RenderedCardContent | null>(null);
-  const [displayContent, setDisplayContent] = useState<RenderedCardContent | null>(null);
   const [intervals, setIntervals] = useState<ScheduleIntervalPreview[]>([]);
   const [memoryState, setMemoryState] = useState<FSRSCardMemoryState | null>(null);
   const [startTimeMs, setStartTimeMs] = useState<number>(Date.now());
@@ -120,7 +119,6 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
     if (!currentCard) {
       activeCardIdRef.current = null;
       setRenderedContent(null);
-      setDisplayContent(null);
       setIntervals([]);
       setMemoryState(null);
       return;
@@ -129,7 +127,6 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
     activeCardIdRef.current = currentCard.id;
     // Reset immediately so previous card content does not leak into current card during fetch
     setRenderedContent(null);
-    setDisplayContent(null);
     setIntervals([]);
     setMemoryState(null);
     setStartTimeMs(Date.now());
@@ -137,15 +134,13 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
     void fetchCardRender(currentCard.id);
   }, [currentCard, fetchCardRender]);
 
-  useEffect(() => {
-    if (!renderedContent) {
-      setDisplayContent(null);
-      return;
-    }
-
-    const questionHtml = resolveHtmlMediaUrls(renderedContent.questionHtml);
-    const answerHtml = resolveHtmlMediaUrls(renderedContent.answerHtml);
-    setDisplayContent({ ...renderedContent, questionHtml, answerHtml });
+  const displayContent = useMemo(() => {
+    if (!renderedContent) return null;
+    return {
+      ...renderedContent,
+      questionHtml: sanitizeAnkiDisplayHtml(renderedContent.questionHtml),
+      answerHtml: sanitizeAnkiDisplayHtml(renderedContent.answerHtml),
+    };
   }, [renderedContent]);
 
   // Rate card action
@@ -376,8 +371,10 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
   const openImageViewer = (event: React.MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
     if (target.tagName !== 'IMG') return;
-    const src = (target as HTMLImageElement).src;
-    setZoomedImageSrc(src);
+    const rawSrc = (target as HTMLImageElement).getAttribute('src') || (target as HTMLImageElement).src;
+    const safeSrc = resolveAnkiMediaUrl(rawSrc);
+    if (!safeSrc) return;
+    setZoomedImageSrc(safeSrc);
     setImageZoom(1);
   };
 
@@ -645,11 +642,11 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
                 </div>
 
                 <div className="text-sm sm:text-base font-normal leading-relaxed text-zinc-100">
-                  {displayContent || renderedContent ? (
+                  {displayContent ? (
                     <div
                       className="anki-card-front cursor-zoom-in"
                       onClick={openImageViewer}
-                      dangerouslySetInnerHTML={{ __html: (displayContent || renderedContent)!.questionHtml }}
+                      dangerouslySetInnerHTML={{ __html: displayContent.questionHtml }}
                     />
                   ) : (
                     <ClozeLatexCard text={currentCard.note?.fields[0] || ''} isAnswer={false} />
@@ -664,11 +661,11 @@ export const AnkiReviewPlayer: React.FC<AnkiReviewPlayerProps> = ({
                     Resposta
                   </div>
                   <div className="text-sm sm:text-base font-normal leading-relaxed text-zinc-100">
-                    {displayContent || renderedContent ? (
+                    {displayContent ? (
                       <div
                         className="anki-card-back cursor-zoom-in"
                         onClick={openImageViewer}
-                        dangerouslySetInnerHTML={{ __html: (displayContent || renderedContent)!.answerHtml }}
+                        dangerouslySetInnerHTML={{ __html: displayContent.answerHtml }}
                       />
                     ) : (
                       <ClozeLatexCard text={currentCard.note?.fields[1] || ''} isAnswer={true} />

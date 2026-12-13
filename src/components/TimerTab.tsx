@@ -212,7 +212,7 @@ export const TimerTab: React.FC<TimerTabProps> = ({
       serverOffset: serverOffsetRef.current,
       sourceClientId: clientInstanceIdRef.current,
     };
-    window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload }, '*');
+    window.postMessage({ source: 'cfo-web', type: 'TIMER_SYNC_FROM_WEB', payload }, window.location.origin);
     try {
       document.dispatchEvent(
         new CustomEvent('cfo-timer-web-event', {
@@ -405,6 +405,7 @@ export const TimerTab: React.FC<TimerTabProps> = ({
     };
 
     const handleExtensionMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
       if (event.data?.source === 'cfo-extension' && event.data?.type === 'TIMER_SYNC_FROM_EXTENSION') {
         handleExtensionData(event.data.payload);
       }
@@ -430,7 +431,7 @@ export const TimerTab: React.FC<TimerTabProps> = ({
             type: 'AUTH_SESSION_SYNC',
             payload: { token: session, serverUrl: window.location.origin },
           },
-          '*'
+          window.location.origin
         );
       }
     } catch {

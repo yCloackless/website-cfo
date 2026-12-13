@@ -176,10 +176,12 @@ export const PrivacyPolicyModal: React.FC<PrivacyPolicyModalProps> = ({
               Seus dados pessoais somente são acessados por serviços estritamente indispensáveis ao funcionamento da infraestrutura:
             </p>
             <ul className={`space-y-1.5 text-xs pl-2 ${mutedText}`}>
-              <li>• <strong>Render Inc.:</strong> Hospedagem da aplicação e do banco de dados relacional com isolamento lógico.</li>
-              <li>• <strong>Cloudflare:</strong> Defesa perimetral contra negação de serviço (DDoS) e desafio anti-robô (Turnstile).</li>
-              <li>• <strong>Resend:</strong> Envio de e-mails transacionais (como recuperação de senha e alertas de segurança).</li>
-              <li>• <strong>Google Gemini API:</strong> Quando você clica voluntariamente em <em>Análise Pedagógica por IA</em>, enviamos apenas o resumo de disciplinas e minutos estudados para gerar o feedback educacional. Nenhum dado de identidade, credencial ou senha é transmitido ao modelo de IA.</li>
+              <li>• <strong>Render Inc. (EUA):</strong> Hospedagem da aplicação e do banco de dados relacional com isolamento lógico e criptografia em trânsito/repouso.</li>
+              <li>• <strong>Cloudflare (EUA/Global):</strong> Defesa perimetral contra negação de serviço (DDoS), desafio anti-robô (Turnstile) e armazenamento de objetos R2 para arquivos enviados.</li>
+              <li>• <strong>Resend (EUA):</strong> Envio de e-mails transacionais (como recuperação de senha e alertas de segurança).</li>
+              <li>• <strong>Google Gemini API e OpenAI API (EUA):</strong> Mediante seu consentimento específico para processamento por IA, processam apenas o conteúdo estritamente necessário à funcionalidade solicitada (como resumos de estudo, dúvidas acadêmicas, extração de questões ou leitura de boletim enviado). Nenhuma senha, token de sessão ou credencial de autenticação é transmitido.</li>
+              <li>• <strong>WolframAlpha LLC (EUA):</strong> Quando você utiliza a resolução simbólica na Calculadora IA, apenas a expressão matemática enviada é consultada.</li>
+              <li>• <strong>Google LLC (Firebase Auth / Google Calendar API) e Notion Labs Inc. (EUA):</strong> Acionados exclusivamente quando você opta por vincular sua conta Google Agenda ou workspace do Notion.</li>
             </ul>
           </section>
 

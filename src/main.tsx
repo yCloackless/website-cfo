@@ -39,8 +39,24 @@ if (typeof document !== 'undefined') {
     }
   });
 
-  // Inicializa a telemetria passiva RUM (Core Web Vitals)
-  initRumCollector();
+  // Inicializa a telemetria passiva RUM (Core Web Vitals) somente mediante consentimento analítico (LGPD)
+  let rumStarted = false;
+  const startRumIfConsented = () => {
+    if (rumStarted) return;
+    try {
+      const rawPrefs = localStorage.getItem('cfo_cookie_preferences');
+      if (!rawPrefs) return;
+      const prefs = JSON.parse(rawPrefs);
+      if (prefs?.analytics === true) {
+        rumStarted = true;
+        initRumCollector();
+      }
+    } catch {
+      // Sem consentimento explícito válido, não coleta métricas RUM
+    }
+  };
+  startRumIfConsented();
+  window.addEventListener('cfo-cookie-preferences-updated', startRumIfConsented);
 }
 
 createRoot(document.getElementById('root')!).render(

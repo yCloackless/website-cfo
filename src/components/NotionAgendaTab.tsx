@@ -18,6 +18,7 @@ import {
   RevisionCycleKey,
 } from "../types";
 import { NotionCalendar } from "./NotionCalendar";
+import { safeExternalHttpUrl } from "../utils/mediaUrl";
 import {
   fetchNotionRevisoes,
   checkinRevision,
@@ -592,11 +593,11 @@ export const NotionAgendaTab: React.FC<NotionAgendaTabProps> = ({ theme, showToa
                         <td className="py-2.5 px-4 font-medium">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="truncate">{item.assunto}</span>
-                            {item.url && (
+                            {safeExternalHttpUrl(item.url) && (
                               <a
-                                href={item.url}
+                                href={safeExternalHttpUrl(item.url)}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className={`shrink-0 opacity-40 hover:opacity-100`}
                                 title="Abrir página no Notion"
                               >

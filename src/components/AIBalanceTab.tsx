@@ -33,6 +33,7 @@ import {
   WeeklyCycle,
 } from '../types';
 import { StudyColumnCharts } from './StudyColumnCharts';
+import { safeExternalHttpUrl } from '../utils/mediaUrl';
 import { ConfirmModal } from './ConfirmModal';
 import {
   checkinRevision,
@@ -667,11 +668,11 @@ export const AIBalanceTab: React.FC<AIBalanceTabProps> = ({
                                     <p className={`text-xs sm:text-sm font-bold ${isDark ? 'text-slate-100' : 'text-slate-900'}`}>
                                       {topic.item.assunto}
                                     </p>
-                                    {topic.item.url && (
+                                    {safeExternalHttpUrl(topic.item.url) && (
                                       <a
-                                        href={topic.item.url}
+                                        href={safeExternalHttpUrl(topic.item.url)}
                                         target="_blank"
-                                        rel="noreferrer"
+                                        rel="noopener noreferrer"
                                         className="text-slate-400 hover:text-[#0056D2] dark:hover:text-sky-400"
                                         title="Abrir no Notion"
                                       >

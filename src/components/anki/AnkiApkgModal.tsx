@@ -90,7 +90,7 @@ export const AnkiApkgModal: React.FC<AnkiApkgModalProps> = ({
       : '/api/anki/export-apkg';
 
     // Direct browser trigger
-    window.open(url, '_blank');
+    window.open(url, '_blank', 'noopener,noreferrer');
     showToast?.('Exportação iniciada! Seu arquivo .apkg começará a baixar.', 'success');
   };
 

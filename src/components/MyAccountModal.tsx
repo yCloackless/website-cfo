@@ -186,10 +186,11 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
     };
   }, [sidebarLayout]);
 
+  const [profile, setProfile] = useState<UserProfileData | null>(null);
   const effectiveLayout: SidebarLayoutConfig = sidebarLayout ?? internalSidebarLayout;
   const effectiveCanAccessNotion =
     canAccessNotion !== undefined ? canAccessNotion : readStoredCanAccessNotion();
-  const effectiveIsAdmin = isAdmin !== undefined ? isAdmin : readStoredIsAdmin();
+  const effectiveIsAdmin = isAdmin !== undefined ? isAdmin : (profile ? profile.role === 'admin' : readStoredIsAdmin());
 
   const isSidebarItemVisible = useCallback(
     (itemId: string) => {
@@ -274,7 +275,6 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
   });
   const [loading, setLoading] = useState(false);
   const [fetchingProfile, setFetchingProfile] = useState(false);
-  const [profile, setProfile] = useState<UserProfileData | null>(null);
 
   // Estados da Extensão de Navegador (Desktop)
   const [extToken, setExtToken] = useState('');
@@ -371,6 +371,52 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
   const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState(false);
   const [isTermsModalOpen, setIsTermsModalOpen] = useState(false);
   const [isCookieModalOpen, setIsCookieModalOpen] = useState(false);
+  const [aiProcessingConsent, setAiProcessingConsent] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem('cfo_ai_processing_consent') !== 'revoked';
+    } catch {
+      return true;
+    }
+  });
+  const [savingAiConsent, setSavingAiConsent] = useState(false);
+
+  const handleToggleAiConsent = async () => {
+    if (savingAiConsent) return;
+    const nextGranted = !aiProcessingConsent;
+    setSavingAiConsent(true);
+    setStatusMessage(null);
+    try {
+      const res = await apiFetch('/api/privacy/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          category: 'ai_processing',
+          status: nextGranted ? 'granted' : 'revoked',
+          policyVersion: '1.0',
+        }),
+      });
+      if (!res.ok) {
+        setStatusMessage({ type: 'error', text: 'Não foi possível atualizar o consentimento de IA.' });
+        return;
+      }
+      setAiProcessingConsent(nextGranted);
+      try {
+        localStorage.setItem('cfo_ai_processing_consent', nextGranted ? 'granted' : 'revoked');
+      } catch {
+        // Ignore storage errors
+      }
+      setStatusMessage({
+        type: 'success',
+        text: nextGranted
+          ? 'Processamento por IA habilitado em suas preferências LGPD.'
+          : 'Processamento por IA revogado com sucesso (LGPD Art. 18, IX).',
+      });
+    } catch {
+      setStatusMessage({ type: 'error', text: 'Erro de conexão ao atualizar consentimento de IA.' });
+    } finally {
+      setSavingAiConsent(false);
+    }
+  };
 
   // Carrega perfil ao abrir o modal
   useEffect(() => {
@@ -2245,6 +2291,43 @@ export const MyAccountModal: React.FC<MyAccountModalProps> = ({
                         Preferências de Cookies
                       </button>
                     </div>
+                  </div>
+
+                  {/* Controle de Consentimento de Processamento por IA */}
+                  <div
+                    className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${
+                      isNotion
+                        ? cardSurfaceClass
+                        : isDark
+                          ? 'bg-slate-950/40 border-slate-800'
+                          : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <span className={`font-bold text-sm block ${headingTextClass}`}>
+                        Processamento por Inteligência Artificial (LGPD Art. 7º, I)
+                      </span>
+                      <p className={mutedTextClass}>
+                        Autoriza o envio minimizado de dados acadêmicos para Gemini, OpenAI e WolframAlpha nos recursos opcionais de IA.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={aiProcessingConsent}
+                      aria-label="Alternar consentimento de processamento por IA"
+                      disabled={savingAiConsent}
+                      onClick={() => void handleToggleAiConsent()}
+                      className={`shrink-0 px-3.5 py-2 rounded-lg font-semibold text-xs border transition cursor-pointer disabled:opacity-50 ${
+                        aiProcessingConsent
+                          ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-400 hover:bg-emerald-600/30'
+                          : isNotion
+                            ? secondaryButtonClass
+                            : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {savingAiConsent ? 'Salvando...' : aiProcessingConsent ? 'Autorizado' : 'Revogado'}
+                    </button>
                   </div>
 
                   {/* Formulário de Abertura de Solicitação LGPD */}
