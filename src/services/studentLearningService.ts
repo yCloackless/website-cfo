@@ -47,8 +47,10 @@ export class StudentLearningService {
     if (!question.correct_option) throw new Error('QUESTION_HAS_NO_OFFICIAL_ANSWER');
     const selected = String(data.selectedOption || '').trim().toUpperCase();
     if (!/^[A-E]$/.test(selected)) throw new Error('INVALID_SELECTED_OPTION');
-    const responseSeconds = data.responseSeconds == null ? null : Math.max(0, Math.round(Number(data.responseSeconds)));
-    const confidence = data.confidenceScore == null ? null : Math.min(1, Math.max(0, Number(data.confidenceScore)));
+    const rawResp = data.responseSeconds == null ? null : Number(data.responseSeconds);
+    const responseSeconds = rawResp !== null && Number.isFinite(rawResp) ? Math.max(0, Math.round(rawResp)) : null;
+    const rawConf = data.confidenceScore == null ? null : Number(data.confidenceScore);
+    const confidence = rawConf !== null && Number.isFinite(rawConf) ? Math.min(1, Math.max(0, rawConf)) : null;
     const isCorrect = selected === question.correct_option;
     const errorType = isCorrect ? null : (data.errorType || 'UNKNOWN');
     const id = crypto.randomUUID();
@@ -131,7 +133,8 @@ export class StudentLearningService {
   }
 
   public recommendQuestions(userId: string, limit = 10): any[] {
-    const safeLimit = Math.min(20, Math.max(1, Math.floor(limit)));
+    const parsedLimit = Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 10;
+    const safeLimit = Math.min(20, Math.max(1, parsedLimit));
     const rows = this.db.prepare(`
       SELECT q.*, COALESCE(k.mastery_score, 0) AS learner_mastery,
         (SELECT COUNT(*) FROM student_question_attempts a WHERE a.user_id = ? AND a.question_id = q.id) AS attempts
@@ -145,7 +148,8 @@ export class StudentLearningService {
   }
 
   public createSimulation(userId: string, mode: 'TRADITIONAL' | 'ADAPTIVE', count = 10): any {
-    const questions = this.recommendQuestions(userId, Math.min(50, Math.max(1, count)));
+    const parsedCount = Number.isFinite(Number(count)) ? Math.floor(Number(count)) : 10;
+    const questions = this.recommendQuestions(userId, Math.min(50, Math.max(1, parsedCount)));
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db.prepare('INSERT INTO student_simulations (id, user_id, mode, status, question_ids_json, created_at) VALUES (?, ?, ?, \'CREATED\', ?, ?)')
@@ -170,7 +174,13 @@ export class StudentLearningService {
   public getSimulation(userId: string, id: string): any | null {
     const row = this.db.prepare('SELECT * FROM student_simulations WHERE id = ? AND user_id = ?').get(id, userId) as any;
     if (!row) return null;
-    const questionIds = JSON.parse(row.question_ids_json || '[]') as string[];
+    let questionIds: string[] = [];
+    try {
+      const parsedIds = JSON.parse(row.question_ids_json || '[]');
+      questionIds = Array.isArray(parsedIds) ? parsedIds.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      questionIds = [];
+    }
     const questions = questionIds.map((questionId) => {
       const question = this.db.prepare('SELECT id, statement, support_text, options_json, discipline, topic, subtopic, difficulty FROM exam_questions WHERE id = ? AND user_id = ?').get(questionId, userId) as any;
       if (!question) return null;
@@ -210,7 +220,13 @@ export class StudentLearningService {
   public adaptSimulation(userId: string, id: string, answeredQuestionId: string, isCorrect: boolean): any | null {
     const row = this.db.prepare('SELECT * FROM student_simulations WHERE id = ? AND user_id = ? AND mode = \'ADAPTIVE\'').get(id, userId) as any;
     if (!row) return null;
-    const ids = JSON.parse(row.question_ids_json || '[]') as string[];
+    let ids: string[] = [];
+    try {
+      const parsedIds = JSON.parse(row.question_ids_json || '[]');
+      ids = Array.isArray(parsedIds) ? parsedIds.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      ids = [];
+    }
     const answered = this.db.prepare('SELECT topic, discipline FROM exam_questions WHERE id = ? AND user_id = ?').get(answeredQuestionId, userId) as any;
     const remaining = ids.filter((questionId) => questionId !== answeredQuestionId);
     const knowledge = this.listKnowledge(userId);

@@ -26,9 +26,19 @@ function getResendClient(): Resend {
 }
 
 function getFromAddress(): string {
-  return process.env.EMAIL_FROM || 'onboarding@resend.dev';
+  return String(process.env.EMAIL_FROM || 'onboarding@resend.dev').replace(/[\r\n\0]+/g, '').trim();
 }
 const APP_NAME = 'CFO CBMERJ';
+
+function stripControlChars(value: string): string {
+  return String(value || '').replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim();
+}
+
+function isValidSingleEmailAddress(email: string): boolean {
+  if (!email || email.length > 254) return false;
+  if (/[\r\n\x00-\x1f\x7f,;<>]/.test(email)) return false;
+  return /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(email);
+}
 
 // ---------------------------------------------------------------------------
 // Templates de E-mail
@@ -45,8 +55,10 @@ function escapeEmailHtml(value: string): string {
 
 function buildPasswordResetEmail(code: string, username: string): { subject: string; html: string; text: string } {
   const subject = `${APP_NAME} — Código de Recuperação de Senha`;
-  const safeUsernameHtml = escapeEmailHtml(username);
-  const safeCodeHtml = escapeEmailHtml(code);
+  const cleanUsername = stripControlChars(username).slice(0, 120);
+  const cleanCode = stripControlChars(code).slice(0, 32);
+  const safeUsernameHtml = escapeEmailHtml(cleanUsername);
+  const safeCodeHtml = escapeEmailHtml(cleanCode);
 
   const html = `
 <!DOCTYPE html>
@@ -125,11 +137,11 @@ function buildPasswordResetEmail(code: string, username: string): { subject: str
   const text = [
     `${APP_NAME} — Recuperação de Senha`,
     '',
-    `Olá, ${username}`,
+    `Olá, ${cleanUsername}`,
     '',
     'Seu código de recuperação de senha é:',
     '',
-    `  ${code}`,
+    `  ${cleanCode}`,
     '',
     'Válido por 15 minutos. Uso único.',
     '',
@@ -159,6 +171,11 @@ export async function sendPasswordResetEmail(
   username: string,
   code: string
 ): Promise<SendPasswordResetResult> {
+  const cleanToEmail = String(toEmail || '').trim();
+  if (!isValidSingleEmailAddress(cleanToEmail)) {
+    return { sent: false, error: 'EMAIL_INVALID_RECIPIENT' };
+  }
+
   const isProd = process.env.NODE_ENV === 'production';
   const { subject, html, text } = buildPasswordResetEmail(code, username);
 
@@ -175,7 +192,7 @@ export async function sendPasswordResetEmail(
     const client = getResendClient();
     const { error } = await client.emails.send({
       from: getFromAddress(),
-      to: [toEmail],
+      to: [cleanToEmail],
       subject,
       html,
       text,
@@ -185,17 +202,17 @@ export async function sendPasswordResetEmail(
       console.error('[Email] Falha ao enviar via Resend.');
       return {
         sent: false,
-        error: error.message,
+        error: 'EMAIL_SEND_FAILED',
       };
     }
 
     console.log('[Email] Solicitação aceita pelo provedor.');
     return { sent: true };
-  } catch (err: any) {
+  } catch {
     console.error('[Email] Falha de comunicação com o provedor.');
     return {
       sent: false,
-      error: err?.message,
+      error: 'EMAIL_SEND_FAILED',
     };
   }
 }

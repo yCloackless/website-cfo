@@ -64,7 +64,13 @@ export interface GamificationStatus {
 }
 
 function resolveDateStr(now?: Date | string): string {
-  if (typeof now === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(now)) return now;
+  if (typeof now === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(now)) {
+    const [y, m, d] = now.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d) {
+      return now;
+    }
+  }
   const target = now instanceof Date ? now : new Date();
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: process.env.APP_TIME_ZONE || 'America/Sao_Paulo',
@@ -155,7 +161,7 @@ export class GamificationService {
           if (iceShields < MAX_ICE_SHIELDS) {
             iceShields += 1;
           }
-          if (pendingShieldEvent) {
+          if (pendingShieldEvent && Array.isArray(pendingShieldEvent.missedDates)) {
             pendingShieldEvent.missedDates = pendingShieldEvent.missedDates.filter((d) => d !== sDate);
             pendingShieldEvent.remainingShields = iceShields;
             if (pendingShieldEvent.missedDates.length === 0) {
@@ -173,11 +179,14 @@ export class GamificationService {
       lastMilestone = Math.floor(initialStreak / SHIELD_MILESTONE_DAYS) * SHIELD_MILESTONE_DAYS;
       lastEvaluatedDate = yesterdayStr;
     } else if (lastEvaluatedDate < yesterdayStr) {
-      // 3. Avalia dias já encerrados desde a última checagem até ontem
-      let cursor = addDaysISO(lastEvaluatedDate, 1);
+      // 3. Avalia dias já encerrados desde a última checagem até ontem (limitado a 1500 dias para evitar DoS)
+      const earliestCursor = addDaysISO(yesterdayStr, -1500);
+      let cursor = lastEvaluatedDate < earliestCursor ? earliestCursor : addDaysISO(lastEvaluatedDate, 1);
       const newlySavedDates: string[] = [];
+      let safety = 0;
 
-      while (cursor <= yesterdayStr) {
+      while (cursor <= yesterdayStr && safety < 1505) {
+        safety += 1;
         const secs = dailyMap.get(cursor) || 0;
         const streakIntoPrev = this.computeStreakEndingAt(addDaysISO(cursor, -1), dailyMap, shieldedDates);
         if (secs < QUALIFYING_DAY_SECONDS && !shieldedDates.has(cursor)) {

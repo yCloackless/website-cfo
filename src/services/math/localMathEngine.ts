@@ -91,8 +91,12 @@ const DISALLOWED_AST_TYPES = new Set([
   'ObjectNode',
   'AccessorNode',
   'BlockNode',
+  'RangeNode',
+  'ConditionalNode',
 ]);
 const DISALLOWED_CALLS = new Set<string>(DISABLED_MATH_FUNCTIONS);
+
+const SAFE_VAR_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,15}$/;
 
 function assertSafeMathAst(expr: string, allowAssignment = false): void {
   const ast = parserMath.parse(expr);
@@ -133,11 +137,24 @@ function assertSafeMathAst(expr: string, allowAssignment = false): void {
 const DISALLOWED_SYMBOLIC_FUNCTIONS =
   /\b(?:sum|prod|taylor|expand|factor|defint|integrate|diff|solve|solveEquations|partfrac|laplace|ilt|matrix|vector|matget|vecget|invert|determinant|dot|cross|factorial|resize|random|randomInt|zeros|ones|range|kron|eval|evaluate|import|config)\s*\(/i;
 
+function astHasFreeSymbol(node: MathNode): boolean {
+  let hasSym = false;
+  node.traverse((child: MathNode) => {
+    if (child.type === 'SymbolNode') {
+      const name = String((child as any).name || '');
+      if (name !== 'pi' && name !== 'e') {
+        hasSym = true;
+      }
+    }
+  });
+  return hasSym;
+}
+
 function assertSafeSymbolicComplexity(expr: string, maxSymbolicExponent = 20): void {
   if (DISALLOWED_SYMBOLIC_FUNCTIONS.test(expr)) {
     throw new Error('MATH_SYMBOLIC_FUNCTION_NOT_ALLOWED');
   }
-  // Prevent synchronous event-loop freezes in nerdamer (e.g. /expandir (x+1)^500 or /fatorar x^500-1)
+  // Prevent synchronous event-loop freezes in nerdamer (e.g. /expandir (x+1)^500 or (x+1)^(2*100))
   const expMatches = expr.matchAll(/\^\s*\(?(-?\d+(?:\.\d+)?)\)?/g);
   for (const m of expMatches) {
     if (Math.abs(Number(m[1])) > maxSymbolicExponent) {
@@ -146,6 +163,29 @@ function assertSafeSymbolicComplexity(expr: string, maxSymbolicExponent = 20): v
   }
   if (/\^[^,;]*\^/.test(expr)) {
     throw new Error('MATH_SYMBOLIC_NESTED_POWER');
+  }
+
+  const segments = expr.split(/[;\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const segment of segments) {
+    const sides = segment.includes('=') ? segment.split('=').map((s) => s.trim()) : [segment];
+    for (const side of sides) {
+      if (!side) throw new Error('MATH_UNSAFE_AST_NODE');
+      assertSafeMathAst(side);
+      const ast = parserMath.parse(side);
+      ast.traverse((node: MathNode) => {
+        const isPowOp = node.type === 'OperatorNode' && (node as any).fn === 'pow';
+        const isPowFn = node.type === 'FunctionNode' && String((node as any).fn?.name || '') === 'pow';
+        if (isPowOp || isPowFn) {
+          const expNode: MathNode | undefined = (node as any).args?.[1];
+          if (expNode && !astHasFreeSymbol(expNode)) {
+            const val = Number(limitedEvaluate(expNode.toString(), {}));
+            if (!Number.isFinite(val) || Math.abs(val) > maxSymbolicExponent) {
+              throw new Error('MATH_SYMBOLIC_EXPONENT_TOO_LARGE');
+            }
+          }
+        }
+      });
+    }
   }
 }
 
@@ -300,11 +340,7 @@ function safeToTex(expr: string): string {
     const parsed: MathNode = parserMath.parse(expr);
     return parsed.toTex({ parenthesis: 'auto' });
   } catch {
-    try {
-      return nerdamerToTex(nerdamer(expr), expr);
-    } catch {
-      return expr;
-    }
+    return expr;
   }
 }
 
@@ -371,8 +407,8 @@ function solveLinearSystem(body: string, originalInput: string, command?: string
     .map((s) => s.trim())
     .filter(Boolean);
 
-  if (equations.length < 2) {
-    return failResponse(originalInput, 'Informe pelo menos duas equações separadas por ";" para resolver o sistema.', command);
+  if (equations.length < 2 || equations.length > 8) {
+    return failResponse(originalInput, 'Informe entre 2 e 8 equações separadas por ";" para resolver o sistema.', command, true);
   }
 
   try {
@@ -523,8 +559,15 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
 
   // 2. Derivatives
   if (command === '/derivar') {
-    const [exprPart, varPart] = normalized.split(',').map((s) => s.trim());
+    const parts = normalized.split(',').map((s) => s.trim());
+    if (parts.length > 2 || !parts[0]) {
+      return failResponse(rawInput, 'Use o formato: /derivar expressão[, variável]', command, true);
+    }
+    const [exprPart, varPart] = parts;
     const varName = varPart || detectMainVariable(exprPart);
+    if (!SAFE_VAR_NAME_RE.test(varName)) {
+      return failResponse(rawInput, 'Variável inválida para derivação.', command, true);
+    }
     try {
       assertSafeSymbolicComplexity(exprPart, 20);
       const result = nerdamer.diff(exprPart, varName);
@@ -552,8 +595,15 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
 
   // 3. Integrals
   if (command === '/integrar') {
-    const [exprPart, varPart] = normalized.split(',').map((s) => s.trim());
+    const parts = normalized.split(',').map((s) => s.trim());
+    if (parts.length > 2 || !parts[0]) {
+      return failResponse(rawInput, 'Use o formato: /integrar expressão[, variável]', command, true);
+    }
+    const [exprPart, varPart] = parts;
     const varName = varPart || detectMainVariable(exprPart);
+    if (!SAFE_VAR_NAME_RE.test(varName)) {
+      return failResponse(rawInput, 'Variável inválida para integração.', command, true);
+    }
     try {
       assertSafeSymbolicComplexity(exprPart, 15);
       const result = nerdamer.integrate(exprPart, varName);
@@ -582,12 +632,16 @@ export function solveWithLocalEngine(rawInput: string, explicitCommand?: string)
   // 4. Limits
   if (command === '/limite') {
     const parts = normalized.split(',').map((s) => s.trim());
-    if (parts.length < 3) {
-      return failResponse(rawInput, 'Use o formato: /limite expressão, variável, ponto (ex: /limite sin(x)/x, x, 0)', command);
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+      return failResponse(rawInput, 'Use o formato: /limite expressão, variável, ponto (ex: /limite sin(x)/x, x, 0)', command, true);
     }
     const [exprPart, varPart, pointPart] = parts;
+    if (!SAFE_VAR_NAME_RE.test(varPart)) {
+      return failResponse(rawInput, 'Variável inválida para cálculo de limite.', command, true);
+    }
     try {
       assertSafeSymbolicComplexity(exprPart, 15);
+      assertSafeSymbolicComplexity(pointPart, 15);
       const result = nerdamer(`limit(${exprPart}, ${varPart}, ${pointPart})`);
       const text = result.text();
       if (/Infinity|NaN/i.test(text) && !/oo/i.test(pointPart)) {

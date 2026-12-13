@@ -144,9 +144,10 @@ export function parseWolframJsonResponse(
 export async function solveWithWolfram(
   expression: string,
   command?: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  allowExternalAi: boolean = true
 ): Promise<MathSolveResponse | null> {
-  if (!isWolframConfigured()) {
+  if (!allowExternalAi || !isWolframConfigured()) {
     return null;
   }
 

@@ -110,6 +110,9 @@ export async function initiateGoogleCalendarAuth(): Promise<{ success: boolean; 
       throw new Error(err.message || 'Falha ao obter URL de autenticação com o Google');
     }
     const { url } = await res.json();
+    if (typeof url !== 'string' || !/^https:\/\/accounts\.google\.com\//i.test(url)) {
+      throw new Error('URL de autenticação do Google inválida.');
+    }
     popup.location.href = url;
   } catch (err) {
     try {

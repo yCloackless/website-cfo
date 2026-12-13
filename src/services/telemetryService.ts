@@ -35,8 +35,32 @@ class TelemetryService {
     const validNames = ['FCP', 'LCP', 'CLS', 'INP', 'TTFB'];
     if (!validNames.includes(data.name)) return false;
 
-    // Sanitização de rota para evitar vazamento ou poluição de chaves
-    const cleanUrl = (data.url || '/').split('?')[0].slice(0, 100);
+    const maxBound = data.name === 'CLS' ? 1000 : 600_000;
+    if (!Number.isFinite(data.value) || data.value < 0 || data.value > maxBound) {
+      return false;
+    }
+
+    if (data.rating !== 'good' && data.rating !== 'needs-improvement' && data.rating !== 'poor') {
+      return false;
+    }
+
+    // Sanitização estrita de rota para evitar TypeError, vazamento de PII ou poluição de chaves
+    const rawUrl = typeof data.url === 'string' ? data.url : '/';
+    let pathOnly = rawUrl.replace(/[\x00-\x1f\x7f]+/g, '').trim();
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(pathOnly)) {
+      try {
+        pathOnly = new URL(pathOnly).pathname;
+      } catch {
+        pathOnly = '/';
+      }
+    }
+    const cleanUrl = (
+      pathOnly
+        .split(/[?#]/)[0]
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ':email')
+        .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ':id')
+        .replace(/\/\d{4,}/g, '/:id') || '/'
+    ).slice(0, 100);
     const key = `${data.name}:${cleanUrl}`;
 
     if (!this.metricsMap.has(key)) {

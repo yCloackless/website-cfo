@@ -33,16 +33,19 @@ if (redisUrl) {
       console.log('⚡ [Redis] Conectado com sucesso para rate limiting e sessões distribuídas.');
     });
 
+    const sanitizeRedisErr = (msg: string) => msg.replace(/(rediss?:\/\/)([^@\s]+)@/gi, '$1***@');
+
     redisClient.on('error', (err) => {
       isConnected = false;
-      console.warn('⚠️ [Redis] Falha transitória na conexão:', err.message);
+      console.warn('⚠️ [Redis] Falha transitória na conexão:', sanitizeRedisErr(err.message));
     });
 
     redisClient.on('close', () => {
       isConnected = false;
     });
   } catch (err) {
-    console.warn('⚠️ [Redis] Não foi possível instanciar o cliente Redis, usando fallback local:', (err as Error).message);
+    const safeMsg = (err as Error).message.replace(/(rediss?:\/\/)([^@\s]+)@/gi, '$1***@');
+    console.warn('⚠️ [Redis] Não foi possível instanciar o cliente Redis, usando fallback local:', safeMsg);
     redisClient = null;
   }
 } else {
@@ -80,7 +83,8 @@ export function createRateLimitRedisStore(prefix: string) {
 export async function setCadetLockInRedis(userId: string, sessionId: string, ttlSeconds: number = 18000): Promise<void> {
   if (!isRedisAvailable() || !redisClient) return;
   try {
-    await redisClient.set(`cadet:lock:${userId}`, sessionId, 'EX', ttlSeconds);
+    const safeTtl = Math.max(1, Number.isFinite(ttlSeconds) ? Math.trunc(ttlSeconds) : 18000);
+    await redisClient.set(`cadet:lock:${userId}`, sessionId, 'EX', safeTtl);
   } catch (err) {
     console.warn('⚠️ [Redis] Falha ao gravar trava do cadete:', (err as Error).message);
   }

@@ -123,6 +123,13 @@ export function addDays(dateStr: string, days: number): string {
   return `${y}-${m}-${day}`;
 }
 
+function notionFetch(input: string, init?: RequestInit): Promise<Response> {
+  if (typeof localStorage !== "undefined") {
+    return apiFetch(input, init);
+  }
+  return fetch(input, init);
+}
+
 /**
  * Status da conexão com o Notion
  */
@@ -132,7 +139,7 @@ export async function getNotionConnectionStatus(): Promise<{
   hasDatabaseId: boolean;
 }> {
   try {
-    const res = await fetch("/api/notion/status");
+    const res = await notionFetch("/api/notion/status");
     if (!res.ok) throw new Error("Status endpoint falhou");
     return await res.json();
   } catch (e) {
@@ -149,7 +156,7 @@ export async function fetchNotionRevisoes(): Promise<{
   error?: string;
 }> {
   try {
-    const res = await fetch("/api/notion/revisoes");
+    const res = await notionFetch("/api/notion/revisoes");
     if (res.status === 403 || res.status === 401) {
       try {
         localStorage.removeItem(LOCAL_STORAGE_KEY);
@@ -185,7 +192,7 @@ export async function checkinRevision(
   checked: boolean = true
 ): Promise<{ success: boolean; item?: NotionRevisionItem; error?: string }> {
   try {
-    const res = await fetch("/api/notion/checkin", {
+    const res = await notionFetch("/api/notion/checkin", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pageId, cycleKey, checked }),
@@ -223,7 +230,7 @@ export async function createNewStudy(study: {
   tipoRevisao?: string[];
 }): Promise<{ success: boolean; item?: NotionRevisionItem; error?: string }> {
   try {
-    const res = await fetch("/api/notion/novo-estudo", {
+    const res = await notionFetch("/api/notion/novo-estudo", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(study),
@@ -248,7 +255,7 @@ export async function renameNotionStudy(
   assunto: string
 ): Promise<{ success: boolean; item?: NotionRevisionItem; error?: string }> {
   try {
-    const res = await fetch(`/api/notion/estudo/${encodeURIComponent(pageId)}`, {
+    const res = await notionFetch(`/api/notion/estudo/${encodeURIComponent(pageId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ assunto }),
@@ -268,7 +275,7 @@ export async function duplicateNotionStudy(
   pageId: string
 ): Promise<{ success: boolean; item?: NotionRevisionItem; error?: string }> {
   try {
-    const res = await fetch(`/api/notion/estudo/${encodeURIComponent(pageId)}/duplicar`, {
+    const res = await notionFetch(`/api/notion/estudo/${encodeURIComponent(pageId)}/duplicar`, {
       method: "POST",
     });
     const data = await res.json().catch(() => ({}));
@@ -286,7 +293,7 @@ export async function deleteNotionStudy(
   pageId: string
 ): Promise<{ success: boolean; deletedId?: string; error?: string }> {
   try {
-    const res = await fetch(`/api/notion/estudo/${encodeURIComponent(pageId)}`, {
+    const res = await notionFetch(`/api/notion/estudo/${encodeURIComponent(pageId)}`, {
       method: "DELETE",
     });
     const data = await res.json().catch(() => ({}));

@@ -17,6 +17,37 @@ export interface AuditEntry {
 
 const AUDIT_LOG_FILE = path.join(process.cwd(), 'data', 'audit.log');
 const MAX_AUDIT_LOG_BYTES = 10 * 1024 * 1024;
+const AUDIT_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
+
+function maskIpForAudit(value: unknown): string {
+  const ip = String(value || '').trim().replace(/^::ffff:/, '');
+  if (!ip) return '[PROTECTED]';
+  if (ip.includes('.')) {
+    const parts = ip.split('.');
+    return parts.length === 4 ? `${parts[0]}.${parts[1]}.x.x` : '[PROTECTED]';
+  }
+  if (ip.includes(':')) {
+    const parts = ip.split(':').filter(Boolean);
+    return `${parts.slice(0, 2).join(':') || 'ipv6'}:…`;
+  }
+  return '[PROTECTED]';
+}
+
+function pruneExpiredAuditLogs(dir: string, nowMs = Date.now()): void {
+  try {
+    const entries = fs.readdirSync(dir);
+    for (const name of entries) {
+      if (!/^audit-.*\.log$/.test(name)) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (nowMs - stat.mtimeMs > AUDIT_RETENTION_MS) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {}
+    }
+  } catch {}
+}
 
 export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
   try {
@@ -25,24 +56,29 @@ export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
 
-    const eventType = entry.eventType || entry.action || 'SECURITY_ALERT';
-    const username = entry.username || entry.actor;
+    const sanitizeMetaStr = (val: unknown, maxLen: number): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      return val.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, maxLen);
+    };
+
+    const eventType = sanitizeMetaStr(entry.eventType || entry.action || 'SECURITY_ALERT', 80) || 'SECURITY_ALERT';
+    const username = sanitizeMetaStr(entry.username || entry.actor, 120);
 
     const fullEntry: AuditEntry = {
       timestamp: new Date().toISOString(),
       eventType,
-      action: entry.action || eventType,
+      action: sanitizeMetaStr(entry.action || eventType, 80) || eventType,
       username,
-      actor: entry.actor || username,
-      resource: entry.resource,
-      status: entry.status,
-      ip: entry.ip,
-      userAgent: entry.userAgent || null,
-      userId: entry.userId || null,
+      actor: sanitizeMetaStr(entry.actor, 120) || username,
+      resource: sanitizeMetaStr(entry.resource, 200),
+      status: sanitizeMetaStr(entry.status, 40),
+      ip: maskIpForAudit(sanitizeMetaStr(entry.ip, 64)),
+      userAgent: sanitizeMetaStr(entry.userAgent, 250) || null,
+      userId: sanitizeMetaStr(entry.userId, 120) || null,
       details: entry.details ? { ...entry.details } : undefined,
     };
 
-    // Sanitiza recursivamente qualquer menção acidental a senhas, tokens ou segredos
+    // Sanitiza recursivamente qualquer menção acidental a senhas, tokens, segredos ou PII inline
     if (fullEntry.details) {
       const sensitiveKeys = new Set([
         'password',
@@ -52,24 +88,58 @@ export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
         'token',
         'accesstoken',
         'refreshtoken',
+        'resettoken',
+        'sessiontoken',
+        'csrftoken',
+        'idtoken',
         'secret',
+        'clientsecret',
         'totp',
         'code',
+        'resetcode',
+        'otp',
         'cookie',
+        'cookies',
+        'setcookie',
         'authorization',
         'totpsecret',
         'recoverycode',
         'backupcode',
         'apikey',
+        'xapikey',
         'privatekey',
+        'encryptionkey',
+        'masterkey',
+        'sessionid',
+        'passphrase',
+        'jwt',
+        'bearer',
+        'credential',
+        'email',
+        'phone',
+        'telefone',
+        'cpf',
+        'rg',
       ]);
+      const sensitiveKeyPattern = /(password|secret|token|cookie|authorization|apikey|privatekey|totp|recoverycode|backupcode|passphrase|sessionid|credential)/i;
+      const redactString = (str: string): string => {
+        const clean = str.replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 1000);
+        if (/^Bearer\s+\S+/i.test(clean) || /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(clean)) {
+          return '[REDACTED]';
+        }
+        return clean.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]');
+      };
       const redactRecursive = (value: unknown, depth = 0): unknown => {
         if (depth > 5) return '[TRUNCATED]';
-        if (Array.isArray(value)) return value.map((item) => redactRecursive(item, depth + 1));
+        if (typeof value === 'string') return redactString(value);
+        if (Array.isArray(value)) return value.slice(0, 50).map((item) => redactRecursive(item, depth + 1));
         if (value && typeof value === 'object') {
           const out: Record<string, unknown> = {};
+          let count = 0;
           for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-            if (sensitiveKeys.has(k.toLowerCase().replace(/[^a-z0-9]/g, ''))) continue;
+            const normKey = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (sensitiveKeys.has(normKey) || sensitiveKeyPattern.test(normKey)) continue;
+            if (++count > 50) break;
             out[k] = redactRecursive(v, depth + 1);
           }
           return out;
@@ -84,6 +154,7 @@ export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
       const rotated = path.join(dir, `audit-${new Date().toISOString().replace(/[:.]/g, '-')}.log`);
       fs.renameSync(AUDIT_LOG_FILE, rotated);
     }
+    pruneExpiredAuditLogs(dir);
     fs.appendFileSync(AUDIT_LOG_FILE, line, { encoding: 'utf-8', mode: 0o600 });
   } catch (err) {
     console.error('[Audit Log] Falha ao registrar evento de auditoria:', err);
@@ -91,12 +162,13 @@ export function logAuditEvent(entry: Omit<AuditEntry, 'timestamp'>): void {
 }
 
 export function readRecentAuditLogs(limit: number = 50): AuditEntry[] {
+  const safeLimit = Math.min(500, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 50));
   try {
     if (!fs.existsSync(AUDIT_LOG_FILE)) return [];
     const content = fs.readFileSync(AUDIT_LOG_FILE, 'utf-8');
     const lines = content.trim().split('\n').filter(Boolean);
     const entries: AuditEntry[] = [];
-    for (let i = lines.length - 1; i >= 0 && entries.length < limit; i--) {
+    for (let i = lines.length - 1; i >= 0 && entries.length < safeLimit; i--) {
       try {
         entries.push(JSON.parse(lines[i]));
       } catch {}

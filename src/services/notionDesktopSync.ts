@@ -37,12 +37,9 @@ export function desktopNotionAuthorizedUser(
   }
 
   const suppliedKey = suppliedHeader.replace(/^Bearer\s+/i, "").trim();
-  const expectedBuffer = Buffer.from(expectedKey);
-  const suppliedBuffer = Buffer.from(suppliedKey);
-  if (
-    expectedBuffer.length !== suppliedBuffer.length ||
-    !crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)
-  ) {
+  const expectedDigest = crypto.createHash("sha256").update(expectedKey, "utf8").digest();
+  const suppliedDigest = crypto.createHash("sha256").update(suppliedKey, "utf8").digest();
+  if (!crypto.timingSafeEqual(expectedDigest, suppliedDigest)) {
     return { ok: false, status: 401, error: "UNAUTHORIZED" };
   }
 

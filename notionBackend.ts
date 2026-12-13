@@ -47,7 +47,12 @@ function getNotionCacheFile(): string {
 
 export function isValidNotionPageId(pageId: string): boolean {
   const clean = String(pageId || "").trim();
-  return Boolean(clean) && clean.length <= 128 && !/[\/\\?#\s]/.test(clean) && !clean.includes("..");
+  return (
+    Boolean(clean) &&
+    clean.length <= 128 &&
+    !/[\/\\?#\s%&=@:;\x00-\x1f\x7f]/.test(clean) &&
+    !clean.includes("..")
+  );
 }
 
 export function subscribeNotionChanges(listener: (event: NotionChangeEvent) => void): () => void {
@@ -217,7 +222,7 @@ function parseNotionPage(page: any): BackendNotionRevisionItem {
     mes8: readCheckbox(props, "Mês 8", "Mes 8"),
     mes9: readCheckbox(props, "Mês 9", "Mes 9"),
     mes10: readCheckbox(props, "Mês 10", "Mes 10"),
-    url: page.url,
+    url: typeof page.url === "string" && /^https:\/\/(?:www\.)?notion\.so\//.test(page.url.trim()) ? page.url.trim().slice(0, 500) : undefined,
     updatedAt: page.last_edited_time || new Date().toISOString(),
   };
 }
@@ -242,13 +247,14 @@ export async function fetchRevisoesFromNotion(): Promise<{
     let nextCursor: string | undefined;
 
     for (let page = 0; page < MAX_NOTION_QUERY_PAGES; page++) {
-      const response = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
+      const response = await fetch(`https://api.notion.com/v1/databases/${encodeURIComponent(databaseId)}/query`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Notion-Version": "2022-06-28",
           "Content-Type": "application/json",
         },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           page_size: 100,
           ...(nextCursor ? { start_cursor: nextCursor } : {}),
@@ -257,8 +263,7 @@ export async function fetchRevisoesFromNotion(): Promise<{
       });
 
       if (!response.ok) {
-        const errText = await response.text();
-        console.warn(`[Notion API] Status ${response.status}:`, errText);
+        console.warn(`[Notion API] Status ${response.status} ao consultar banco.`);
         const cached = readLocalRevisoes();
         return {
           items: cached,
@@ -278,7 +283,7 @@ export async function fetchRevisoesFromNotion(): Promise<{
     saveLocalRevisoes(allResults);
     return { items: allResults, source: "notion_api" };
   } catch (err: any) {
-    console.error("[Notion API] Falha na requisição:", err);
+    console.error("[Notion API] Falha na requisição:", err?.message || "UNKNOWN_ERROR");
     const cached = readLocalRevisoes();
     return {
       items: cached,
@@ -342,7 +347,7 @@ export async function updateCheckinInNotion(
   const notionProp = NOTION_CYCLE_LABELS[cycleKey];
 
   try {
-    const patchRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+    const patchRes = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(pageId)}`, {
       method: "PATCH",
       headers: notionHeaders(apiKey),
       signal: AbortSignal.timeout(10_000),
@@ -356,8 +361,7 @@ export async function updateCheckinInNotion(
     });
 
     if (!patchRes.ok) {
-      const err = await patchRes.text();
-      console.warn(`[Notion API] Falha ao atualizar checkbox ${notionProp}:`, err);
+      console.warn(`[Notion API] Falha ao atualizar checkbox (${patchRes.status}).`);
       return { success: false, error: "NOTION_UPDATE_FAILED" };
     }
 
@@ -375,7 +379,7 @@ export async function updateCheckinInNotion(
       item: updatedItem,
     };
   } catch (e: any) {
-    console.error("[Notion API] Erro de rede ao atualizar página:", e);
+    console.error("[Notion API] Erro de rede ao atualizar página:", e?.message || "UNKNOWN_ERROR");
     return { success: false, error: "NOTION_UPDATE_FAILED" };
   }
 }
@@ -429,8 +433,7 @@ export async function createStudyInNotion(newStudy: {
     });
 
     if (!createRes.ok) {
-      const errText = await createRes.text();
-      console.warn(`[Notion API] Falha ao criar página (${createRes.status}):`, errText);
+      console.warn(`[Notion API] Falha ao criar página (${createRes.status}).`);
       return { success: false, syncedToNotion: false, error: "NOTION_CREATE_FAILED" };
     }
 
@@ -446,8 +449,8 @@ export async function createStudyInNotion(newStudy: {
       item: createdItem,
       syncedToNotion: true,
     };
-  } catch (e) {
-    console.error("[Notion API] Falha ao enviar nova página:", e);
+  } catch (e: any) {
+    console.error("[Notion API] Falha ao enviar nova página:", e?.message || "UNKNOWN_ERROR");
     return { success: false, syncedToNotion: false, error: "NOTION_CREATE_FAILED" };
   }
 }
@@ -473,7 +476,7 @@ export async function renameStudyInNotion(
   try {
     let titlePropName = "Assunto";
     try {
-      const pageRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+      const pageRes = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(pageId)}`, {
         method: "GET",
         headers: notionHeaders(apiKey),
         signal: AbortSignal.timeout(10_000),
@@ -491,7 +494,7 @@ export async function renameStudyInNotion(
       // Fallback to default "Assunto" title property
     }
 
-    const patchRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+    const patchRes = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(pageId)}`, {
       method: "PATCH",
       headers: notionHeaders(apiKey),
       signal: AbortSignal.timeout(10_000),
@@ -505,8 +508,7 @@ export async function renameStudyInNotion(
     });
 
     if (!patchRes.ok) {
-      const err = await patchRes.text();
-      console.warn("[Notion API] Falha ao renomear página:", err);
+      console.warn(`[Notion API] Falha ao renomear página (${patchRes.status}).`);
       return { success: false, error: "NOTION_UPDATE_FAILED" };
     }
 
@@ -520,8 +522,8 @@ export async function renameStudyInNotion(
     emitNotionChange("upsert", updatedItem.id);
 
     return { success: true, item: updatedItem };
-  } catch (e) {
-    console.error("[Notion API] Erro de rede ao renomear página:", e);
+  } catch (e: any) {
+    console.error("[Notion API] Erro de rede ao renomear página:", e?.message || "UNKNOWN_ERROR");
     return { success: false, error: "NOTION_UPDATE_FAILED" };
   }
 }
@@ -571,7 +573,7 @@ export async function deleteStudyInNotion(
   const { items, apiKey } = authTarget;
 
   try {
-    const patchRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+    const patchRes = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(pageId)}`, {
       method: "PATCH",
       headers: notionHeaders(apiKey),
       signal: AbortSignal.timeout(10_000),
@@ -579,16 +581,15 @@ export async function deleteStudyInNotion(
     });
 
     if (!patchRes.ok) {
-      const err = await patchRes.text();
-      console.warn("[Notion API] Falha ao excluir/arquivar página:", err);
+      console.warn(`[Notion API] Falha ao excluir/arquivar página (${patchRes.status}).`);
       return { success: false, error: "NOTION_DELETE_FAILED" };
     }
 
     saveLocalRevisoes(items.filter((it) => it.id !== pageId));
     emitNotionChange("delete", pageId);
     return { success: true, deletedId: pageId };
-  } catch (e) {
-    console.error("[Notion API] Erro de rede ao excluir página:", e);
+  } catch (e: any) {
+    console.error("[Notion API] Erro de rede ao excluir página:", e?.message || "UNKNOWN_ERROR");
     return { success: false, error: "NOTION_DELETE_FAILED" };
   }
 }
