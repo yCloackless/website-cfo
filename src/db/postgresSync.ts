@@ -3,7 +3,7 @@ import { postgresConnectionOptions } from './postgresTls';
 
 type PgResult = { rows?: Record<string, unknown>[]; rowCount?: number; command?: string };
 
-const workerSource = `
+export const POSTGRES_WORKER_SOURCE = `
 const { parentPort, workerData } = require('node:worker_threads');
 const { Pool } = require('pg');
 
@@ -39,7 +39,7 @@ const normalize = (sql) => {
   return normalized;
 };
 
-const redactPgError = (err) => String((err && err.message) || err).replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[redacted]');
+const redactPgError = (err) => String((err && err.message) || err).replace(/postgres(?:ql)?:\\/\\/[^\\s'"]+/gi, '[redacted]');
 
 // Inicialização com teste de conectividade e circuit breaker
 (async () => {
@@ -199,7 +199,7 @@ export class PostgresSyncDatabase {
     if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL_REQUIRED');
     const channel = new MessageChannel();
     this.port = channel.port1;
-    this.worker = new Worker(workerSource, { eval: true, workerData: postgresConnectionOptions(process.env.DATABASE_URL) });
+    this.worker = new Worker(POSTGRES_WORKER_SOURCE, { eval: true, workerData: postgresConnectionOptions(process.env.DATABASE_URL) });
     this.worker.postMessage({ port: channel.port2 }, [channel.port2]);
   }
 
@@ -209,7 +209,11 @@ export class PostgresSyncDatabase {
     const converted = postgresParams(sql, params);
     this.port.postMessage({ id, sql: converted.text, params: converted.values, signal });
     const state = new Int32Array(signal);
-    while (Atomics.load(state, 0) === 0) Atomics.wait(state, 0, 0, 1000);
+    const deadline = Date.now() + 60_000;
+    while (Atomics.load(state, 0) === 0) {
+      if (Date.now() > deadline) throw new Error('POSTGRES_SYNC_WORKER_TIMEOUT');
+      Atomics.wait(state, 0, 0, 1000);
+    }
     const response = receiveMessageOnPort(this.port)?.message as { id?: number; error?: string; result?: PgResult } | undefined;
     if (!response || response.id !== id) throw new Error('POSTGRES_SYNC_PROTOCOL_ERROR');
     if (response.error) throw new Error(response.error);

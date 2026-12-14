@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { getDb, DatabaseService } from '../src/db/database';
-import { PostgresSyncDatabase } from '../src/db/postgresSync';
+import { PostgresSyncDatabase, POSTGRES_WORKER_SOURCE } from '../src/db/postgresSync';
 import { postgresConnectionOptions } from '../src/db/postgresTls';
 import { AnkiRepository } from '../src/db/ankiRepository';
 import {
@@ -264,4 +265,14 @@ test('11. Boolean Inserts: notifications, activation tokens, and recovery codes 
     assert.doesNotMatch(sql, /,\s*0\s*,/, `Insert must use FALSE instead of integer 0 for PostgreSQL boolean column: ${sql}`);
     assert.match(sql, /\bFALSE\b/i, `Insert must explicitly use SQL FALSE: ${sql}`);
   }
+});
+
+test('12. PostgresSyncDatabase worker source parses cleanly and redacts connection URLs', () => {
+  assert.doesNotThrow(() => new vm.Script(POSTGRES_WORKER_SOURCE, { filename: 'postgresSyncWorker.js' }));
+
+  const match = POSTGRES_WORKER_SOURCE.match(/const redactPgError = ([^\n;]+);/);
+  assert.ok(match, 'redactPgError helper must exist in POSTGRES_WORKER_SOURCE');
+  const redactPgError = new Function(`return (${match[1]});`)() as (err: unknown) => string;
+  const redacted = redactPgError(new Error('connect failed for postgresql://cfo_user:secret123@db.host:5432/cfo?sslmode=require'));
+  assert.equal(redacted, 'connect failed for [redacted]');
 });
